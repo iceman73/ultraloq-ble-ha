@@ -248,6 +248,8 @@ class UtecBleDevice:
             self._requests.append(request)
 
     def supports_command(self, command: BLECommandCode) -> bool:
+        if command == BLECommandCode.READ_LOG_BY_TIME:
+            return self.model == "Bolt" and self.protocol.bt264_layout
         return self.protocol.supports_command(command, self.capabilities)
 
     def require_command(self, command: BLECommandCode) -> None:
@@ -822,10 +824,16 @@ class UtecBleResponse:
         self.request = request
         self.response_completed = asyncio.Event()
         self.device = device
+        self.activity_records: list[bytes] = []
+        self.activity_status: int | None = None
+        self.activity_error: str | None = None
 
     async def _receive_write_response(
         self, sender: BleakGATTCharacteristic, data: bytearray
     ):
+        if self.request.command == BLECommandCode.READ_LOG_BY_TIME:
+            self._receive_activity(data)
+            return
         try:
             logger.debug(
                 "(%s) Notification chunk for %s sender=%s raw=%s",
@@ -841,6 +849,44 @@ class UtecBleResponse:
         except Exception as e:
             e.add_note(f"({self.device.mac_uuid}) Error receiving write response.")
             raise self.device.error(e)
+
+    def _receive_activity(self, data: bytearray) -> None:
+        """Collect bounded, CRC-checked activity frames without logging user data."""
+        if self.response_completed.is_set():
+            return
+        try:
+            self._append(data, bytearray(self.request.aes_key))
+            while len(self.buffer) >= 4:
+                if self.buffer[0] != 0x7F:
+                    raise ValueError("Invalid activity frame header")
+                size = int.from_bytes(self.buffer[1:3], "little") + 3
+                if not 6 <= size <= 24:
+                    raise ValueError("Invalid activity frame size")
+                padded = ((size + 15) // 16) * 16
+                if len(self.buffer) < padded:
+                    return
+                frame = bytes(self.buffer[:size])
+                del self.buffer[:padded]
+                crc = 0
+                for value in frame[3:-1]:
+                    crc = CRC8Table[crc ^ value]
+                if crc != frame[-1]:
+                    raise ValueError("Invalid activity frame CRC")
+                if frame[3] != BleResponseCode.READ_LOG_BY_TIME.value:
+                    raise ValueError("Unexpected activity acknowledgement")
+                self.activity_status = frame[4]
+                if self.activity_status != 0:
+                    self.response_completed.set()
+                    return
+                if len(frame[5:-1]) != 18:
+                    raise ValueError("Invalid activity payload length")
+                self.activity_records.append(frame[5:-1])
+                if len(self.activity_records) >= int.from_bytes(self.request.data[-4:], "little"):
+                    self.response_completed.set()
+                    return
+        except Exception as err:
+            self.activity_error = str(err)
+            self.response_completed.set()
 
     def reset(self):
         self.buffer = bytearray(0)
@@ -899,6 +945,8 @@ class UtecBleResponse:
 
     @property
     def success(self) -> bool:
+        if self.request.command == BLECommandCode.READ_LOG_BY_TIME:
+            return self.activity_error is None and bool(self.activity_records)
         if not self.completed or self.length <= 4:
             return False
         # UL3 data-bearing replies put payload at byte 4 (no status byte), including
