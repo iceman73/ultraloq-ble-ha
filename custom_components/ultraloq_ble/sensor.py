@@ -109,6 +109,8 @@ async def async_setup_entry(
     for lock in locks:
         if hasattr(lock, "activity_store"):
             entities.append(UltraloqLastActionSensor(lock))
+            entities.append(UltraloqLastUnlockSensor(lock))
+            entities.append(UltraloqMappedUsersSensor(lock))
         for description in SENSORS:
             if (
                 description.key.startswith("autolock_")
@@ -249,3 +251,37 @@ class UltraloqLastActionSensor(UltraloqEntity, SensorEntity):
     @property
     def extra_state_attributes(self):
         return self.lock.last_activity or {}
+
+
+class UltraloqLastUnlockSensor(UltraloqLastActionSensor):
+    _attr_name = "Last Unlock"
+    _attr_icon = "mdi:lock-open-outline"
+
+    def __init__(self, lock):
+        UltraloqEntity.__init__(self, lock, "last_unlock")
+
+    @property
+    def native_value(self):
+        row = self.lock.last_unlock
+        return activity_label(row) if row else None
+
+    @property
+    def extra_state_attributes(self):
+        return self.lock.last_unlock or {}
+
+
+class UltraloqMappedUsersSensor(UltraloqLastActionSensor):
+    _attr_name = "Mapped Users"
+    _attr_icon = "mdi:account-group"
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, lock):
+        UltraloqEntity.__init__(self, lock, "mapped_users")
+
+    @property
+    def native_value(self):
+        return len(self.lock.activity_store.data["users"])
+
+    @property
+    def extra_state_attributes(self):
+        return {"automatic_discovery": False}
