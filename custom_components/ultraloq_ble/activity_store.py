@@ -30,7 +30,7 @@ class ActivityStore:
         self.read_mutex = asyncio.Lock()
         self.unsubscribe = None
         self.cancel_delay = None
-        self.task = None
+        self.tasks = set()
         self.entry = None
         self.generation = 0
         self.data = {"users": {}, "seen": [], "latest": None, "last_unlock": None, "trigger_entity": None}
@@ -68,8 +68,8 @@ class ActivityStore:
 
     async def async_stop(self):
         self.stop_trigger()
-        if self.task and not self.task.done():
-            await asyncio.gather(self.task, return_exceptions=True)
+        if self.tasks:
+            await asyncio.gather(*tuple(self.tasks), return_exceptions=True)
 
     async def async_set_trigger(self, entity):
         async with self.mutex:
@@ -91,10 +91,12 @@ class ActivityStore:
         @callback
         def launch(_now):
             self.cancel_delay = None
-            self.task = self.entry.async_create_background_task(
+            task = self.entry.async_create_background_task(
                 self.hass, self._refresh(generation, expected, timestamp),
                 "Ultraloq activity refresh"
             )
+            self.tasks.add(task)
+            task.add_done_callback(self.tasks.discard)
         self.cancel_delay = async_call_later(self.hass, 5, launch)
 
     async def _refresh(self, generation, expected, timestamp):
@@ -140,15 +142,16 @@ class ActivityStore:
             fresh = []
             initialized = self.data["latest"] is not None
             latest = self.data["latest"]
+            watermark = latest
             last_unlock = self.data["last_unlock"]
             for row in reversed(records):
                 key = activity_key(row)
                 if key not in seen:
                     seen.add(key)
                     self.data["seen"].append(key)
-                    if initialized and datetime.fromisoformat(row["timestamp"]) >= datetime.fromisoformat(latest["timestamp"]):
+                    if initialized and datetime.fromisoformat(row["timestamp"]) >= datetime.fromisoformat(watermark["timestamp"]):
                         fresh.append(row)
-                if latest is None or row["timestamp"] >= latest["timestamp"]:
+                if latest is None or datetime.fromisoformat(row["timestamp"]) >= datetime.fromisoformat(latest["timestamp"]):
                     latest = dict(row)
                 if row["operation"] == "unlock" and (last_unlock is None or datetime.fromisoformat(row["timestamp"]) >= datetime.fromisoformat(last_unlock["timestamp"])):
                     last_unlock = dict(row)
