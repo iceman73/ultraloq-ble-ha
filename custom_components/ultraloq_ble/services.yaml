@@ -113,3 +113,14 @@ set_activity_trigger:
         entity:
           filter:
             - domain: lock
+
+refresh_activity_users:
+  name: Refresh Activity Users
+  description: Read registered usernames and UIDs from the existing U-tec cloud account. Does not change lock settings.
+  fields:
+    device_id:
+      required: true
+      selector:
+        device:
+          filter:
+            - integration: ultraloq_ble
