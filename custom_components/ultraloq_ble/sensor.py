@@ -15,6 +15,10 @@ from homeassistant.const import PERCENTAGE, EntityCategory, UnitOfTime
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
+
+from .activity_store import activity_signal
+from .utecio.activity import activity_label
 from .const import CONF_CLOUD_ACCESS, CONF_CLOUD_BATTERY, DOMAIN, UTEC_LOCKDATA
 from .coordinator import CloudBatteryCoordinator
 from .entity import UltraloqEntity
@@ -103,6 +107,8 @@ async def async_setup_entry(
         cloud = CloudBatteryCoordinator(hass, entry)
 
     for lock in locks:
+        if hasattr(lock, "activity_store"):
+            entities.append(UltraloqLastActionSensor(lock))
         for description in SENSORS:
             if (
                 description.key.startswith("autolock_")
@@ -212,3 +218,34 @@ class UltraloqCloudBatterySensor(UltraloqEntity, SensorEntity):
                 self.lock.mac_uuid.upper(), "device_not_returned"
             ),
         }
+
+
+class UltraloqLastActionSensor(UltraloqEntity, SensorEntity):
+    """Latest native activity, retained independently of connectivity."""
+
+    _attr_name = "Last Action"
+    _attr_icon = "mdi:history"
+    _listen_for_updates = False
+    _attr_should_poll = False
+
+    def __init__(self, lock):
+        super().__init__(lock, "last_action")
+
+    async def async_added_to_hass(self):
+        await super().async_added_to_hass()
+        self.async_on_remove(async_dispatcher_connect(
+            self.hass, activity_signal(self.lock), self.async_write_ha_state
+        ))
+
+    @property
+    def available(self):
+        return True
+
+    @property
+    def native_value(self):
+        row = self.lock.last_activity
+        return activity_label(row) if row else None
+
+    @property
+    def extra_state_attributes(self):
+        return self.lock.last_activity or {}
