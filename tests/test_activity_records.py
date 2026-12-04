@@ -72,5 +72,22 @@ class ActivityTests(unittest.TestCase):
             activity.decode_activity_payload(bytes(17), timezone.utc)
 
 
+    def test_history_position_is_not_identity(self):
+        from dataclasses import replace
+        first = self.record()
+        shifted = replace(first, record_id=9, record_index=9)
+        self.assertEqual(first.deduplication_key, shifted.deduplication_key)
+        self.assertEqual(activity.activity_key(first.normalize({})),
+                         activity.activity_key(shifted.normalize({})))
+
+    def test_activity_label(self):
+        self.assertEqual(activity.activity_label(self.record().normalize({42: "Example User"})),
+                         "Unlocked by Example User")
+        self.assertEqual(activity.activity_label(self.record().normalize({})),
+                         "Unlocked by Unknown User")
+        self.assertEqual(activity.activity_label(self.record("locked", 7).normalize({})),
+                         "Locked Manually")
+
+
 if __name__ == "__main__":
     unittest.main()
