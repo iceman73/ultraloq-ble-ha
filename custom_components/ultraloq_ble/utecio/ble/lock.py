@@ -1,6 +1,7 @@
 from collections.abc import Callable
 import datetime
 
+from ..activity import decode_activity_payload
 from ..enums import BLECommandCode, DeviceLockStatus, DeviceLockWorkMode
 from ..util import date_from_4bytes, date_to_4bytes, to_byte_array
 from .device import (
@@ -119,6 +120,58 @@ class UtecBleLock(UtecBleDevice):
             elif request.command != BLECommandCode.ADMIN_LOGIN:
                 responses[key] = request.response.data.hex()
         return {"responses": responses, "errors": errors}
+
+    async def async_get_activity_logs(self, limit: int, end_time: datetime.datetime) -> dict:
+        """Experimental, bounded, authenticated read of native Bolt history."""
+        self.require_command(BLECommandCode.READ_LOG_BY_TIME)
+        if not 1 <= limit <= 10:
+            raise ValueError("Activity limit must be between 1 and 10")
+        if end_time.utcoffset() is None:
+            raise ValueError("Activity time must include a timezone")
+        payload = date_to_4bytes(end_time) + bytes([32, 0]) + limit.to_bytes(4, "little")
+        request = UtecBleRequest(
+            BLECommandCode.READ_LOG_BY_TIME, data=payload, auth_required=False
+        )
+
+        def queue():
+            self.protocol.queue_login(self)
+            self.add_request(request)
+
+        timed_out = False
+        try:
+            await self.execute_requests(queue)
+        except UtecBleDeviceError:
+            response = getattr(request, "response", None)
+            if response is None or not response.activity_records or response.activity_error:
+                raise
+            timed_out = True
+        response = request.response
+        if response.activity_error:
+            raise UtecBleDeviceError(response.activity_error)
+        if not response.activity_records and response.activity_status is None:
+            raise UtecBleDeviceError("No activity acknowledgement received")
+        users = {}
+        # Existing account metadata, not a complete device user list.
+        user = getattr(self, "config", {}).get("user", {})
+        if isinstance(user, dict) and user.get("name"):
+            try:
+                users[int(user["uid"])] = str(user["name"])
+            except (KeyError, TypeError, ValueError):
+                pass
+        records = {}
+        for data in response.activity_records:
+            record = decode_activity_payload(data, end_time.tzinfo)
+            records[record.deduplication_key] = record.normalize(users)
+        return {
+            "records": sorted(records.values(), key=lambda row: row["timestamp"], reverse=True),
+            "requested_limit": limit,
+            "received_frames": len(response.activity_records),
+            "ack_status": response.activity_status,
+            "complete": len(response.activity_records) >= limit and not timed_out,
+            "partial": timed_out or len(response.activity_records) < limit,
+            "username_source": "existing_account_metadata_only",
+            "experimental": True,
+        }
 
     async def async_set_device_time(
         self, device_time: datetime.datetime | Callable[[], datetime.datetime]
