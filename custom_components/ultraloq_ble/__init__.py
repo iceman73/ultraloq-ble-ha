@@ -45,6 +45,11 @@ from .util import async_fetch_api_devices
 
 DEVICE_ID = "device_id"
 DEVICE_TIME = "datetime"
+SERVICE_GET_ACTIVITY_LOGS = "get_activity_logs"
+GET_ACTIVITY_LOGS_SCHEMA = vol.Schema({
+    vol.Required(DEVICE_ID): cv.string,
+    vol.Optional("limit", default=1): vol.All(vol.Coerce(int), vol.Range(min=1, max=10)),
+})
 AUTOLOCK_DURATION = "duration"
 AUTOLOCK_DOOR_SENSOR = "door_sensor"
 AUTOLOCK_ENABLED = "enabled"
@@ -152,6 +157,18 @@ async def _async_handle_get_device_information(
     return response
 
 
+async def _async_handle_get_activity_logs(
+    hass: HomeAssistant, call: ServiceCall
+) -> ServiceResponse:
+    """Read a bounded set of native activity records without changing the lock."""
+    lock = _find_lock(hass, call.data[DEVICE_ID])
+    try:
+        result = await lock.async_get_activity_logs(call.data["limit"], dt_util.now())
+    except (ValueError, UtecBleDeviceError, UtecBleNotFoundError) as err:
+        raise HomeAssistantError(f"Activity read failed: {err}") from err
+    return {"device": {"name": lock.name}, **result}
+
+
 async def _async_handle_set_device_time(
     hass: HomeAssistant, call: ServiceCall
 ) -> ServiceResponse:
@@ -231,6 +248,13 @@ async def _async_handle_set_device_autolock(
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Register Ultraloq BLE actions."""
 
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_GET_ACTIVITY_LOGS,
+        partial(_async_handle_get_activity_logs, hass),
+        schema=GET_ACTIVITY_LOGS_SCHEMA,
+        supports_response=SupportsResponse.ONLY,
+    )
     hass.services.async_register(
         DOMAIN,
         SERVICE_GET_DEVICE_INFORMATION,
