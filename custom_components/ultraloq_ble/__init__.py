@@ -49,6 +49,7 @@ DEVICE_TIME = "datetime"
 SERVICE_GET_ACTIVITY_LOGS = "get_activity_logs"
 SERVICE_SET_ACTIVITY_USER = "set_activity_user"
 SERVICE_SET_ACTIVITY_TRIGGER = "set_activity_trigger"
+SERVICE_REFRESH_ACTIVITY_USERS = "refresh_activity_users"
 SET_ACTIVITY_TRIGGER_SCHEMA = vol.Schema({
     vol.Required(DEVICE_ID): cv.string,
     vol.Optional("entity_id"): cv.entity_id,
@@ -183,6 +184,13 @@ async def _async_handle_get_activity_logs(
     return {"device": {"name": lock.name}, **result}
 
 
+async def _async_handle_refresh_activity_users(hass: HomeAssistant, call: ServiceCall) -> ServiceResponse:
+    lock = _find_lock(hass, call.data[DEVICE_ID])
+    if not hasattr(lock, "activity_store"):
+        raise ServiceValidationError("Activity is not supported on this lock.")
+    return await lock.activity_store.async_refresh_users(force=True)
+
+
 async def _async_handle_set_activity_trigger(hass: HomeAssistant, call: ServiceCall) -> None:
     lock = _find_lock(hass, call.data[DEVICE_ID])
     if not hasattr(lock, "activity_store"):
@@ -282,6 +290,13 @@ async def _async_handle_set_device_autolock(
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Register Ultraloq BLE actions."""
 
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_REFRESH_ACTIVITY_USERS,
+        partial(_async_handle_refresh_activity_users, hass),
+        schema=vol.Schema({vol.Required(DEVICE_ID): cv.string}),
+        supports_response=SupportsResponse.ONLY,
+    )
     hass.services.async_register(
         DOMAIN,
         SERVICE_SET_ACTIVITY_TRIGGER,
@@ -385,6 +400,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     for lock in devices:
         if hasattr(lock, "activity_store"):
             lock.activity_store.start_trigger(entry)
+            lock.activity_store.start_cloud()
 
     update_listener = entry.add_update_listener(async_update_options)
     hass.data[DOMAIN][entry.entry_id][UPDATE_LISTENER] = update_listener
