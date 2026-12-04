@@ -63,3 +63,31 @@ class ActivityRecord:
     def deduplication_key(self) -> tuple[int, int, str]:
         """Per-lock key; caller must scope the cache to a single device."""
         return self.record_id, self.record_index, self.timestamp.isoformat()
+
+
+def decode_activity_payload(data: bytes, timezone) -> ActivityRecord:
+    """Decode one successful activity response, excluding its status byte.
+
+    The count is transport metadata, not a unique record identifier.
+    The device clock is local wall time; caller supplies the lock timezone.
+    """
+    if len(data) != 18:
+        raise ValueError("Unexpected activity record length")
+    index = int.from_bytes(data[4:8], "little")
+    packed = int.from_bytes(data[8:12], "little")
+    timestamp = datetime(
+        2000 + ((packed >> 26) & 63), (packed >> 22) & 15,
+        (packed >> 17) & 31, (packed >> 12) & 31,
+        (packed >> 6) & 63, packed & 63, tzinfo=timezone,
+    )
+    event = {33: "door_open", 34: "access_failed", 35: "lock",
+             36: "lock_failed", 38: "locked", 39: "unlocked"}.get(data[12], "unknown")
+    info = data[13]
+    if info & 128:
+        info = {0: 10, 1: 11, 2: 12, 3: 13, 4: 14, 5: 15,
+                6: 16, 7: 17, 8: 18, 9: 19, 10: 20, 11: 21,
+                13: 22, 14: 23, 15: 24, 16: 25}.get(info & 127, 0)
+    elif info > 7:
+        info = 0
+    uid = int.from_bytes(data[14:18], "little")
+    return ActivityRecord(index, index, timestamp, event, info, uid or None)
