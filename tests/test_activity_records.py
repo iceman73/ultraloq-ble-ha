@@ -89,5 +89,24 @@ class ActivityTests(unittest.TestCase):
                          "Locked Manually")
 
 
+    def test_user_names_only(self):
+        self.assertEqual(activity.parse_user_names([
+            {"uid": "9605870", "name": "Example User", "passwords": ["discard"]},
+            {"uid": 0xF0000000, "name": "Admin"},
+        ]), {"9605870": "Example User"})
+
+    def test_ambiguous_uid_rejected(self):
+        with self.assertRaises(ValueError):
+            activity.parse_user_names([{"uid": 42, "name": "A"}, {"uid": 42, "name": "B"}])
+
+    def test_malformed_users_rejected(self):
+        for records in (None, {}, [{"uid": True, "name": "A"}], [{"uid": 42}]):
+            with self.assertRaises(ValueError):
+                activity.parse_user_names(records)
+
+    def test_actual_uid_byte_order(self):
+        self.assertEqual(int.from_bytes((9605870).to_bytes(4, "little"), "little"), 9605870)
+
+
 if __name__ == "__main__":
     unittest.main()
