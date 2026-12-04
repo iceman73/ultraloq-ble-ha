@@ -3,6 +3,13 @@ import asyncio
 from datetime import datetime
 
 from homeassistant.helpers.storage import Store
+from homeassistant.core import callback
+from homeassistant.helpers.event import async_track_state_change_event, async_call_later
+from homeassistant.util import dt as dt_util
+from homeassistant.helpers import device_registry as dr
+import logging
+
+_LOGGER = logging.getLogger(__name__)
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
 from .utecio.activity import activity_key
@@ -20,6 +27,12 @@ class ActivityStore:
         self.lock = lock
         self.store = Store(hass, 1, f"ultraloq_ble.activity.{lock.mac_uuid}")
         self.mutex = asyncio.Lock()
+        self.read_mutex = asyncio.Lock()
+        self.unsubscribe = None
+        self.cancel_delay = None
+        self.task = None
+        self.entry = None
+        self.generation = 0
         self.data = {"users": {}, "seen": [], "latest": None, "last_unlock": None, "trigger_entity": None}
 
     async def async_load(self):
@@ -28,6 +41,81 @@ class ActivityStore:
             self.data.update(saved)
         self.lock.last_activity = self.data["latest"]
         self.lock.last_unlock = self.data["last_unlock"]
+
+    async def async_read(self, limit, device_id):
+        async with self.read_mutex:
+            result = await self.lock.async_get_activity_logs(limit, dt_util.now())
+            return await self.async_process(result, device_id)
+
+    def start_trigger(self, entry):
+        self.entry = entry
+        self.stop_trigger()
+        entity = self.data.get("trigger_entity")
+        if entity:
+            self.unsubscribe = async_track_state_change_event(
+                self.hass, [entity], self._state_changed
+            )
+
+    @callback
+    def stop_trigger(self):
+        self.generation += 1
+        if self.unsubscribe:
+            self.unsubscribe()
+            self.unsubscribe = None
+        if self.cancel_delay:
+            self.cancel_delay()
+            self.cancel_delay = None
+
+    async def async_stop(self):
+        self.stop_trigger()
+        if self.task and not self.task.done():
+            await asyncio.gather(self.task, return_exceptions=True)
+
+    async def async_set_trigger(self, entity):
+        async with self.mutex:
+            self.data["trigger_entity"] = entity or None
+            await self.store.async_save(self.data)
+        self.start_trigger(self.entry)
+
+    @callback
+    def _state_changed(self, event):
+        old, new = event.data.get("old_state"), event.data.get("new_state")
+        if not old or not new or new.state not in ("locked", "unlocked") or old.state == new.state or old.state in ("unknown", "unavailable"):
+            return
+        self.generation += 1
+        if self.cancel_delay:
+            self.cancel_delay()
+        generation = self.generation
+        expected = "lock" if new.state == "locked" else "unlock"
+        timestamp = new.last_changed
+        @callback
+        def launch(_now):
+            self.cancel_delay = None
+            self.task = self.entry.async_create_background_task(
+                self.hass, self._refresh(generation, expected, timestamp),
+                "Ultraloq activity refresh"
+            )
+        self.cancel_delay = async_call_later(self.hass, 5, launch)
+
+    async def _refresh(self, generation, expected, timestamp):
+        device = dr.async_get(self.hass).async_get_device(
+            identifiers={("ultraloq_ble", self.lock.mac_uuid)}
+        )
+        if not device:
+            return
+        for attempt in range(2):
+            if generation != self.generation:
+                return
+            try:
+                result = await self.async_read(5, device.id)
+                if any(row["operation"] == expected and
+                       abs((datetime.fromisoformat(row["timestamp"]) - timestamp).total_seconds()) <= 20
+                       for row in result["records"]):
+                    return
+            except Exception:
+                _LOGGER.debug("Activity refresh failed; attempt %s", attempt + 1)
+            if attempt == 0:
+                await asyncio.sleep(5)
 
     async def async_set_name(self, uid, name):
         async with self.mutex:
