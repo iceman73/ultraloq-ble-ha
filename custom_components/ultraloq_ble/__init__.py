@@ -24,6 +24,7 @@ from homeassistant.helpers import config_validation as cv, device_registry as dr
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.util import dt as dt_util
 
+from .activity_store import ActivityStore
 from .const import (
     CONF_API_DEVICES,
     DOMAIN,
@@ -46,6 +47,12 @@ from .util import async_fetch_api_devices
 DEVICE_ID = "device_id"
 DEVICE_TIME = "datetime"
 SERVICE_GET_ACTIVITY_LOGS = "get_activity_logs"
+SERVICE_SET_ACTIVITY_USER = "set_activity_user"
+SET_ACTIVITY_USER_SCHEMA = vol.Schema({
+    vol.Required(DEVICE_ID): cv.string,
+    vol.Required("user_id"): vol.All(vol.Coerce(int), vol.Range(min=1, max=4294967295)),
+    vol.Required("name"): cv.string,
+})
 GET_ACTIVITY_LOGS_SCHEMA = vol.Schema({
     vol.Required(DEVICE_ID): cv.string,
     vol.Optional("limit", default=1): vol.All(vol.Coerce(int), vol.Range(min=1, max=10)),
@@ -166,7 +173,18 @@ async def _async_handle_get_activity_logs(
         result = await lock.async_get_activity_logs(call.data["limit"], dt_util.now())
     except (ValueError, UtecBleDeviceError, UtecBleNotFoundError) as err:
         raise HomeAssistantError(f"Activity read failed: {err}") from err
+    result = await lock.activity_store.async_process(result, call.data[DEVICE_ID])
     return {"device": {"name": lock.name}, **result}
+
+
+async def _async_handle_set_activity_user(hass: HomeAssistant, call: ServiceCall) -> None:
+    """Save a user-confirmed name for a native UID, or remove with empty name."""
+    lock = _find_lock(hass, call.data[DEVICE_ID])
+    if not hasattr(lock, "activity_store"):
+        raise ServiceValidationError("Activity is not supported on this lock.")
+    if call.data["user_id"] == 0xF0000000:
+        raise ServiceValidationError("Reserved administrator UID cannot identify a person.")
+    await lock.activity_store.async_set_name(call.data["user_id"], call.data["name"].strip())
 
 
 async def _async_handle_set_device_time(
@@ -250,6 +268,12 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
     hass.services.async_register(
         DOMAIN,
+        SERVICE_SET_ACTIVITY_USER,
+        partial(_async_handle_set_activity_user, hass),
+        schema=SET_ACTIVITY_USER_SCHEMA,
+    )
+    hass.services.async_register(
+        DOMAIN,
         SERVICE_GET_ACTIVITY_LOGS,
         partial(_async_handle_get_activity_logs, hass),
         schema=GET_ACTIVITY_LOGS_SCHEMA,
@@ -328,6 +352,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         api_devices = await _async_refresh_entry_devices(hass, entry)
 
     devices = _build_ble_devices(api_devices)
+    for lock in devices:
+        if lock.model == "Bolt" and lock.protocol.bt264_layout:
+            lock.activity_store = ActivityStore(hass, lock)
+            await lock.activity_store.async_load()
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = {UTEC_LOCKDATA: devices}
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
