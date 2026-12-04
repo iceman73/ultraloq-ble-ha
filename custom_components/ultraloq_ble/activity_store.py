@@ -1,5 +1,6 @@
 """Local activity metadata; never stores lock credentials."""
 import asyncio
+from datetime import datetime
 
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.dispatcher import async_dispatcher_send
@@ -19,13 +20,14 @@ class ActivityStore:
         self.lock = lock
         self.store = Store(hass, 1, f"ultraloq_ble.activity.{lock.mac_uuid}")
         self.mutex = asyncio.Lock()
-        self.data = {"users": {}, "seen": [], "latest": None}
+        self.data = {"users": {}, "seen": [], "latest": None, "last_unlock": None, "trigger_entity": None}
 
     async def async_load(self):
         saved = await self.store.async_load()
         if isinstance(saved, dict):
             self.data.update(saved)
         self.lock.last_activity = self.data["latest"]
+        self.lock.last_unlock = self.data["last_unlock"]
 
     async def async_set_name(self, uid, name):
         async with self.mutex:
@@ -33,9 +35,9 @@ class ActivityStore:
                 self.data["users"][str(uid)] = name
             else:
                 self.data["users"].pop(str(uid), None)
-            latest = self.data["latest"]
-            if latest and latest.get("user_id") == uid and latest["operation_source"] not in ("manual", "auto_lock", "matter"):
-                latest["user_name"] = name or None
+            for latest in (self.data["latest"], self.data["last_unlock"]):
+                if latest and latest.get("user_id") == uid and latest["operation_source"] not in ("manual", "auto_lock", "matter"):
+                    latest["user_name"] = name or None
             await self.store.async_save(self.data)
             async_dispatcher_send(self.hass, activity_signal(self.lock))
 
@@ -50,18 +52,23 @@ class ActivityStore:
             fresh = []
             initialized = self.data["latest"] is not None
             latest = self.data["latest"]
+            last_unlock = self.data["last_unlock"]
             for row in reversed(records):
                 key = activity_key(row)
                 if key not in seen:
                     seen.add(key)
                     self.data["seen"].append(key)
-                    if initialized and row["timestamp"] >= latest["timestamp"]:
+                    if initialized and datetime.fromisoformat(row["timestamp"]) >= datetime.fromisoformat(latest["timestamp"]):
                         fresh.append(row)
                 if latest is None or row["timestamp"] >= latest["timestamp"]:
                     latest = dict(row)
+                if row["operation"] == "unlock" and (last_unlock is None or datetime.fromisoformat(row["timestamp"]) >= datetime.fromisoformat(last_unlock["timestamp"])):
+                    last_unlock = dict(row)
             self.data["seen"] = self.data["seen"][-256:]
             self.data["latest"] = latest
             self.lock.last_activity = latest
+            self.data["last_unlock"] = last_unlock
+            self.lock.last_unlock = last_unlock
             await self.store.async_save(self.data)
             async_dispatcher_send(self.hass, activity_signal(self.lock))
             for row in fresh:
