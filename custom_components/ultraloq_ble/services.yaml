@@ -96,3 +96,20 @@ set_activity_user:
       required: true
       selector:
         text:
+
+set_activity_trigger:
+  name: Set Activity Trigger
+  description: Read activity automatically after a selected lock entity changes state. Omit the entity to disable. No lock settings are changed.
+  fields:
+    device_id:
+      required: true
+      selector:
+        device:
+          filter:
+            - integration: ultraloq_ble
+    entity_id:
+      required: false
+      selector:
+        entity:
+          filter:
+            - domain: lock
