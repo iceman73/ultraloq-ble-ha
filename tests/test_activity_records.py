@@ -54,5 +54,23 @@ class ActivityTests(unittest.TestCase):
             record.normalize({})
 
 
+    def test_decode_native_fingerprint(self):
+        packed = (26 << 26) | (12 << 22) | (4 << 17) | (16 << 12) | (30 << 6)
+        payload = (
+            (1).to_bytes(4, "little") + (123).to_bytes(4, "little")
+            + packed.to_bytes(4, "little") + bytes([33, 129])
+            + (42).to_bytes(4, "little")
+        )
+        record = activity.decode_activity_payload(payload, timezone.utc)
+        self.assertEqual(record.timestamp, datetime(2026, 12, 4, 16, 30, tzinfo=timezone.utc))
+        self.assertEqual(record.record_index, 123)
+        self.assertEqual(record.normalize({42: "Example User"})["operation_source"], "fingerprint")
+        self.assertEqual(record.normalize({42: "Example User"})["user_name"], "Example User")
+
+    def test_decode_rejects_truncated_payload(self):
+        with self.assertRaises(ValueError):
+            activity.decode_activity_payload(bytes(17), timezone.utc)
+
+
 if __name__ == "__main__":
     unittest.main()
