@@ -48,6 +48,11 @@ DEVICE_ID = "device_id"
 DEVICE_TIME = "datetime"
 SERVICE_GET_ACTIVITY_LOGS = "get_activity_logs"
 SERVICE_SET_ACTIVITY_USER = "set_activity_user"
+SERVICE_SET_ACTIVITY_TRIGGER = "set_activity_trigger"
+SET_ACTIVITY_TRIGGER_SCHEMA = vol.Schema({
+    vol.Required(DEVICE_ID): cv.string,
+    vol.Optional("entity_id"): cv.entity_id,
+})
 SET_ACTIVITY_USER_SCHEMA = vol.Schema({
     vol.Required(DEVICE_ID): cv.string,
     vol.Required("user_id"): vol.All(vol.Coerce(int), vol.Range(min=1, max=4294967295)),
@@ -170,11 +175,22 @@ async def _async_handle_get_activity_logs(
     """Read a bounded set of native activity records without changing the lock."""
     lock = _find_lock(hass, call.data[DEVICE_ID])
     try:
-        result = await lock.async_get_activity_logs(call.data["limit"], dt_util.now())
+        if not hasattr(lock, "activity_store"):
+            raise ServiceValidationError("Activity is not supported on this lock.")
+        result = await lock.activity_store.async_read(call.data["limit"], call.data[DEVICE_ID])
     except (ValueError, UtecBleDeviceError, UtecBleNotFoundError) as err:
         raise HomeAssistantError(f"Activity read failed: {err}") from err
-    result = await lock.activity_store.async_process(result, call.data[DEVICE_ID])
     return {"device": {"name": lock.name}, **result}
+
+
+async def _async_handle_set_activity_trigger(hass: HomeAssistant, call: ServiceCall) -> None:
+    lock = _find_lock(hass, call.data[DEVICE_ID])
+    if not hasattr(lock, "activity_store"):
+        raise ServiceValidationError("Activity is not supported on this lock.")
+    entity = call.data.get("entity_id")
+    if entity and (not entity.startswith("lock.") or hass.states.get(entity) is None):
+        raise ServiceValidationError("Select an existing lock entity.")
+    await lock.activity_store.async_set_trigger(entity)
 
 
 async def _async_handle_set_activity_user(hass: HomeAssistant, call: ServiceCall) -> None:
@@ -266,6 +282,12 @@ async def _async_handle_set_device_autolock(
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Register Ultraloq BLE actions."""
 
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_SET_ACTIVITY_TRIGGER,
+        partial(_async_handle_set_activity_trigger, hass),
+        schema=SET_ACTIVITY_TRIGGER_SCHEMA,
+    )
     hass.services.async_register(
         DOMAIN,
         SERVICE_SET_ACTIVITY_USER,
@@ -360,6 +382,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
+    for lock in devices:
+        if hasattr(lock, "activity_store"):
+            lock.activity_store.start_trigger(entry)
+
     update_listener = entry.add_update_listener(async_update_options)
     hass.data[DOMAIN][entry.entry_id][UPDATE_LISTENER] = update_listener
 
@@ -370,6 +396,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload Ultraloq config entry."""
 
     if unload_ok := await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
+        for lock in hass.data[DOMAIN][entry.entry_id][UTEC_LOCKDATA]:
+            if hasattr(lock, "activity_store"):
+                await lock.activity_store.async_stop()
         update_listener = hass.data[DOMAIN][entry.entry_id][UPDATE_LISTENER]
         update_listener()
         del hass.data[DOMAIN][entry.entry_id]
