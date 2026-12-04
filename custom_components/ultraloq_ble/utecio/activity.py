@@ -123,3 +123,32 @@ def activity_label(row: Mapping) -> str:
     if source in ("fingerprint", "pin", "keycard"):
         return verb + " by Unknown User"
     return verb + " via " + {"matter": "Matter", "app": "App"}.get(source, source.replace("_", " ").title())
+
+
+def parse_user_names(records):
+    """Extract identity metadata only; reject ambiguous or malformed listings."""
+    if not isinstance(records, list):
+        raise ValueError("Expected a user list")
+    users = {}
+    for row in records:
+        if not isinstance(row, dict):
+            raise ValueError("Invalid user record")
+        uid = row.get("uid")
+        if isinstance(uid, bool) or not isinstance(uid, (int, str)):
+            raise ValueError("Invalid user UID")
+        uid = int(uid)
+        if not 0 < uid <= 0xFFFFFFFF:
+            raise ValueError("Invalid user UID")
+        if uid in (0xF0000000, 0xFFFFFFFF):
+            continue
+        name = row.get("name")
+        if not isinstance(name, str):
+            raise ValueError("Invalid user name")
+        name = name.strip()
+        if not name:
+            continue
+        key = str(uid)
+        if key in users and users[key] != name:
+            raise ValueError("Ambiguous user UID")
+        users[key] = name
+    return users
