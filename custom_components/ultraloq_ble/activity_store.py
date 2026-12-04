@@ -1,6 +1,11 @@
 """Local activity metadata; never stores lock credentials."""
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta
+from time import monotonic
+from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.event import async_track_time_interval
+from .utecio.api import UtecClient
 
 from homeassistant.helpers.storage import Store
 from homeassistant.core import callback
@@ -28,12 +33,16 @@ class ActivityStore:
         self.store = Store(hass, 1, f"ultraloq_ble.activity.{lock.mac_uuid}")
         self.mutex = asyncio.Lock()
         self.read_mutex = asyncio.Lock()
+        self.cloud_mutex = asyncio.Lock()
+        self.last_cloud_attempt = float('-inf')
+        self.cloud_unsubscribe = None
+        self.stopping = False
         self.unsubscribe = None
         self.cancel_delay = None
         self.tasks = set()
         self.entry = None
         self.generation = 0
-        self.data = {"users": {}, "seen": [], "latest": None, "last_unlock": None, "trigger_entity": None}
+        self.data = {"users": {}, "seen": [], "latest": None, "last_unlock": None, "trigger_entity": None, "cloud_users": {}, "cloud_refreshed_at": None, "cloud_status": "not_attempted"}
 
     async def async_load(self):
         saved = await self.store.async_load()
@@ -42,10 +51,82 @@ class ActivityStore:
         self.lock.last_activity = self.data["latest"]
         self.lock.last_unlock = self.data["last_unlock"]
 
+    @property
+    def cloud_enabled(self):
+        return bool(self.entry and self.entry.data.get("cloud_access", True)
+                    and self.entry.data.get(CONF_EMAIL) and self.entry.data.get(CONF_PASSWORD))
+
+    @property
+    def names(self):
+        return {**self.data["cloud_users"], **self.data["users"]}
+
+    def resolve_name(self, row):
+        uid = row.get("user_id")
+        if not uid or uid in (0xF0000000, 0xFFFFFFFF) or row["operation_source"] in ("manual", "auto_lock", "auto_unlock", "matter"):
+            return None
+        return self.names.get(str(uid))
+
+    def _update_cached_names(self):
+        for row in (self.data["latest"], self.data["last_unlock"]):
+            if row:
+                row["user_name"] = self.resolve_name(row)
+
+    def _spawn(self, coroutine, title):
+        task = self.entry.async_create_background_task(self.hass, coroutine, title)
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+
+    def start_cloud(self):
+        if not self.cloud_enabled:
+            return
+        self._spawn(self.async_refresh_users(), "Ultraloq startup user refresh")
+        @callback
+        def refresh(_now):
+            if not self.stopping:
+                self._spawn(self.async_refresh_users(), "Ultraloq daily user refresh")
+        self.cloud_unsubscribe = async_track_time_interval(self.hass, refresh, timedelta(hours=24))
+
+    async def async_refresh_users(self, force=False):
+        async with self.cloud_mutex:
+            if self.stopping or not self.cloud_enabled:
+                return {"status": "disabled", "user_count": len(self.names)}
+            if not force and monotonic() - self.last_cloud_attempt < 300:
+                return {"status": "rate_limited", "user_count": len(self.names)}
+            self.last_cloud_attempt = monotonic()
+            try:
+                client = UtecClient(self.entry.data[CONF_EMAIL], self.entry.data[CONF_PASSWORD],
+                                    session=async_get_clientsession(self.hass))
+                client.timeout = 20
+                async with asyncio.timeout(65):
+                    users = await client.get_activity_users(self.lock.config["uuid"])
+            except Exception as err:
+                async with self.mutex:
+                    self.data["cloud_status"] = "error:" + type(err).__name__
+                    await self.store.async_save(self.data)
+                _LOGGER.warning("Ultraloq user refresh failed (%s); keeping cached names", type(err).__name__)
+                async_dispatcher_send(self.hass, activity_signal(self.lock))
+                return {"status": self.data["cloud_status"], "user_count": len(self.names)}
+            async with self.mutex:
+                self.data["cloud_users"] = users
+                self.data["cloud_refreshed_at"] = dt_util.utcnow().isoformat()
+                self.data["cloud_status"] = "ok"
+                self._update_cached_names()
+                await self.store.async_save(self.data)
+                async_dispatcher_send(self.hass, activity_signal(self.lock))
+            return {"status": "ok", "user_count": len(users),
+                    "users": [{"uid": int(uid), "name": name} for uid, name in users.items()]}
+
     async def async_read(self, limit, device_id):
         async with self.read_mutex:
             result = await self.lock.async_get_activity_logs(limit, dt_util.now())
-            return await self.async_process(result, device_id)
+            processed = await self.async_process(result, device_id)
+        if self.cloud_enabled and not self.stopping and any(
+            row.get("user_id") not in (None, 0, 0xF0000000, 0xFFFFFFFF)
+            and row["operation_source"] in ("fingerprint", "pin", "keycard")
+            and not row.get("user_name") for row in processed["records"]
+        ) and monotonic() - self.last_cloud_attempt >= 300:
+            self._spawn(self.async_refresh_users(), "Ultraloq unknown user refresh")
+        return processed
 
     def start_trigger(self, entry):
         self.entry = entry
@@ -67,7 +148,11 @@ class ActivityStore:
             self.cancel_delay = None
 
     async def async_stop(self):
+        self.stopping = True
         self.stop_trigger()
+        if self.cloud_unsubscribe:
+            self.cloud_unsubscribe()
+            self.cloud_unsubscribe = None
         if self.tasks:
             await asyncio.gather(*tuple(self.tasks), return_exceptions=True)
 
@@ -125,9 +210,7 @@ class ActivityStore:
                 self.data["users"][str(uid)] = name
             else:
                 self.data["users"].pop(str(uid), None)
-            for latest in (self.data["latest"], self.data["last_unlock"]):
-                if latest and latest.get("user_id") == uid and latest["operation_source"] not in ("manual", "auto_lock", "matter"):
-                    latest["user_name"] = name or None
+            self._update_cached_names()
             await self.store.async_save(self.data)
             async_dispatcher_send(self.hass, activity_signal(self.lock))
 
@@ -135,9 +218,7 @@ class ActivityStore:
         async with self.mutex:
             records = result["records"]
             for row in records:
-                uid = row.get("user_id")
-                if uid and uid != 0xF0000000 and row["operation_source"] not in ("manual", "auto_lock"):
-                    row["user_name"] = self.data["users"].get(str(uid), row.get("user_name"))
+                row["user_name"] = self.resolve_name(row)
             seen = set(self.data["seen"])
             fresh = []
             initialized = self.data["latest"] is not None
@@ -164,6 +245,7 @@ class ActivityStore:
             async_dispatcher_send(self.hass, activity_signal(self.lock))
             for row in fresh:
                 self.hass.bus.async_fire(EVENT_ACTIVITY, {"device_id": device_id, **row})
-            result["username_source"] = "local_uid_cache_and_account_metadata"
+            result["username_source"] = "local_and_cloud_uid_cache"
+            result["cloud_user_status"] = self.data["cloud_status"]
             result["new_events"] = len(fresh)
             return result
