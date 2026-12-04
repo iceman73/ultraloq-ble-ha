@@ -1,7 +1,7 @@
 """Normalize decoded U-Bolt activity records (no BLE transport or credentials)."""
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 
 _SOURCES = {
     1: "pin", 10: "pin", 2: "fingerprint", 11: "fingerprint",
@@ -60,9 +60,10 @@ class ActivityRecord:
         }
 
     @property
-    def deduplication_key(self) -> tuple[int, int, str]:
+    def deduplication_key(self) -> tuple:
         """Per-lock key; caller must scope the cache to a single device."""
-        return self.record_id, self.record_index, self.timestamp.isoformat()
+        return (self.timestamp.astimezone(timezone.utc).isoformat(), self.event_type,
+                self.source_code, self.user_id)
 
 
 def decode_activity_payload(data: bytes, timezone) -> ActivityRecord:
@@ -91,3 +92,34 @@ def decode_activity_payload(data: bytes, timezone) -> ActivityRecord:
         info = 0
     uid = int.from_bytes(data[14:18], "little")
     return ActivityRecord(index, index, timestamp, event, info, uid or None)
+
+
+def activity_key(row: Mapping) -> str:
+    """History positions shift as new records arrive; exclude them from identity."""
+    import json
+    return json.dumps([
+        datetime.fromisoformat(row["timestamp"]).astimezone(timezone.utc).isoformat(),
+        row["operation"], row["operation_source"], row.get("user_id"),
+    ], separators=(",", ":"))
+
+
+def activity_label(row: Mapping) -> str:
+    operation = row["operation"]
+    source = row["operation_source"]
+    name = row.get("user_name")
+    if operation == "failed_access":
+        return "Failed access attempt"
+    if operation == "failed_lock":
+        return "Failed lock attempt"
+    if operation not in ("lock", "unlock"):
+        return "Unknown activity"
+    verb = "Locked" if operation == "lock" else "Unlocked"
+    if source == "manual":
+        return verb + " Manually"
+    if source in ("auto_lock", "auto_unlock"):
+        return verb + " Automatically"
+    if name:
+        return verb + " by " + name
+    if source in ("fingerprint", "pin", "keycard"):
+        return verb + " by Unknown User"
+    return verb + " via " + {"matter": "Matter", "app": "App"}.get(source, source.replace("_", " ").title())
