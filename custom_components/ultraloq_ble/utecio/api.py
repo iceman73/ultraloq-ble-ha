@@ -10,7 +10,8 @@ import string
 import time
 from typing import Any
 
-from aiohttp import ClientResponse, ClientSession
+from aiohttp import ClientResponse, ClientSession, FormData
+from .activity import parse_user_names
 
 from . import canonical_model, known_devices, logger
 from .ble.lock import UtecBleLock
@@ -256,6 +257,35 @@ class UtecClient:
     async def connect(self):
         await self._fetch_token()
         await self._login()
+
+    async def get_activity_users(self, lock_uuid: str) -> dict[str, str]:
+        """Experimental read-only user list using Android multipart API."""
+        if not self.session:
+            raise InvalidResponse("Shared HTTP session required")
+        if not self.token:
+            await self.connect()
+        form = FormData()
+        form.add_field("token", self.token, content_type="text/plain")
+        form.add_field("data", json.dumps({"uuid": lock_uuid}),
+                       content_type="application/json")
+        headers = {
+            "X-Stage": "release", "X-Api-Version": "3.4",
+            "X-Version": "3.6.4.9", "X-Build": "Debug",
+            "User-Agent": "U home/3.6.4.9 (Android)",
+        }
+        async with self.session.post(
+            "https://cloud.u-tec.com/app/device/lock/user",
+            headers=headers, data=form, timeout=20, allow_redirects=False,
+        ) as resp:
+            if resp.status != 200:
+                raise InvalidResponse(f"User list HTTP status {resp.status}")
+            response = await self._response(resp)
+        if not isinstance(response, dict) or self._is_error_response(response):
+            raise InvalidResponse("User list rejected by cloud API")
+        try:
+            return parse_user_names(response.get("data"))
+        except (ValueError, TypeError):
+            raise InvalidResponse("Unexpected user list format") from None
 
     async def sync_devices(self):
         self.addresses.clear()
