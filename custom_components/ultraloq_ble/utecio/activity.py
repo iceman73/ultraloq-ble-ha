@@ -152,3 +152,53 @@ def parse_user_names(records):
             raise ValueError("Ambiguous user UID")
         users[key] = name
     return users
+
+
+LCM_EVENTS = ("lock_code_manager_credential_used", "lock_code_manager_lock_state_changed")
+
+
+def parse_lcm_event(event_type, data, entity, timestamp):
+    """Accept named credential uses observed by the configured lock only."""
+    if not entity or timestamp.utcoffset() is None:
+        return None
+    if event_type == LCM_EVENTS[0]:
+        if data.get("source") != entity or data.get("target") != entity or data.get("credential_type") != "pin":
+            return None
+        name = data.get("name")
+        operation = data.get("operation")
+    elif event_type == LCM_EVENTS[1]:
+        if data.get("entity_id") != entity:
+            return None
+        slot = data.get("code_slot")
+        if isinstance(slot, bool) or not isinstance(slot, (int, str)) or not str(slot).isdigit() or int(slot) <= 0:
+            return None
+        name = data.get("code_slot_name")
+        operation = {"locked": "lock", "unlocked": "unlock"}.get(data.get("to") or data.get("state"))
+    else:
+        return None
+    if not isinstance(name, str) or not name.strip() or operation not in ("lock", "unlock"):
+        return None
+    return {"timestamp": timestamp.isoformat(), "operation": operation, "name": name.strip()}
+
+
+def correlate_lcm(rows, events, existing, window=10):
+    """Match only unique, mutually unambiguous Matter records to named PIN events.
+
+    Never replace native fingerprint/PIN identities, or label manual operations.
+    Keep the native key unchanged so repeat history reads cannot emit duplicates.
+    """
+    available = {activity_key(row): row for row in rows
+                 if row["operation_source"] == "matter" and activity_key(row) not in existing}
+    candidates = {}
+    for idx, event in enumerate(events):
+        when = datetime.fromisoformat(event["timestamp"])
+        candidates[idx] = [key for key, row in available.items()
+                           if row["operation"] == event["operation"]
+                           and abs((datetime.fromisoformat(row["timestamp"]) - when).total_seconds()) <= window]
+    matches = {}
+    used = set()
+    for idx, keys in candidates.items():
+        if len(keys) == 1 and sum(keys[0] in other for other in candidates.values()) == 1:
+            matches[keys[0]] = events[idx]["name"]
+            used.add(idx)
+    return matches, used
