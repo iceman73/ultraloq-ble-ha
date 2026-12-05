@@ -108,5 +108,53 @@ class ActivityTests(unittest.TestCase):
         self.assertEqual(int.from_bytes((9605870).to_bytes(4, "little"), "little"), 9605870)
 
 
+    def test_modern_lcm_event(self):
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        data = {"source": "lock.front", "target": "lock.front",
+                "credential_type": "pin", "operation": "unlock", "name": "Guest"}
+        event = activity.parse_lcm_event(activity.LCM_EVENTS[0], data, "lock.front", now)
+        self.assertEqual(event["name"], "Guest")
+        self.assertIsNone(activity.parse_lcm_event(activity.LCM_EVENTS[0],
+                         {**data, "source": "sensor.external"}, "lock.front", now))
+        self.assertIsNone(activity.parse_lcm_event(activity.LCM_EVENTS[0], data, "lock.other", now))
+
+    def test_legacy_lcm_event(self):
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        data = {"entity_id": "lock.front", "code_slot": 1, "code_slot_name": "Guest", "to": "unlocked"}
+        self.assertEqual(activity.parse_lcm_event(activity.LCM_EVENTS[1], data, "lock.front", now)["operation"], "unlock")
+
+    def test_lcm_preserves_native_identity(self):
+        matter = self.record(source=21, uid=0xF0000000).normalize({})
+        fingerprint = self.record().normalize({42: "Native"})
+        event = {"timestamp": matter["timestamp"], "operation": "unlock", "name": "Guest"}
+        matches, used = activity.correlate_lcm([matter, fingerprint], [event], {})
+        self.assertEqual(matches, {activity.activity_key(matter): "Guest"})
+        self.assertEqual(used, {0})
+        self.assertEqual(fingerprint["user_name"], "Native")
+
+    def test_lcm_rejects_ambiguity(self):
+        from datetime import timedelta
+        matter = self.record(source=21, uid=0xF0000000).normalize({})
+        other = {**matter, "timestamp": (datetime.fromisoformat(matter["timestamp"]) + timedelta(seconds=3)).isoformat()}
+        event = {"timestamp": matter["timestamp"], "operation": "unlock", "name": "Guest"}
+        self.assertEqual(activity.correlate_lcm([matter, other], [event], {}), ({}, set()))
+        self.assertEqual(activity.correlate_lcm([matter], [event, {**event, "name": "Other"}], {}), ({}, set()))
+        self.assertEqual(activity.correlate_lcm([matter, other], [event], {activity.activity_key(matter): "Guest"}), ({}, set()))
+
+    def test_lcm_repeated_event_does_not_replace_name(self):
+        matter = self.record(source=21).normalize({})
+        event = {"timestamp": matter["timestamp"], "operation": "unlock", "name": "Other"}
+        self.assertEqual(activity.correlate_lcm([matter], [event], {activity.activity_key(matter): "Guest"}), ({}, {0}))
+
+    def test_lcm_rejects_manual_and_old_events(self):
+        from datetime import timedelta
+        matter = self.record(source=21).normalize({})
+        manual = self.record("unlocked", 7).normalize({})
+        event = {"timestamp": matter["timestamp"], "operation": "unlock", "name": "Guest"}
+        self.assertEqual(activity.correlate_lcm([manual], [event], {}), ({}, set()))
+        event["timestamp"] = (datetime.fromisoformat(matter["timestamp"]) + timedelta(seconds=11)).isoformat()
+        self.assertEqual(activity.correlate_lcm([matter], [event], {}), ({}, set()))
+
+
 if __name__ == "__main__":
     unittest.main()
