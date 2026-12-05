@@ -9,6 +9,71 @@ This is a [forked](https://github.com/maeneak/utecio-ha) Home Assistant custom i
 
 I really wanted to have local control over my U-Bolt Pro locks, and the original integration wouldn't even start the config process. So I forked it and fixed the biggest bugs, then did extensive testing and iterating with the help of Codex. In addition to extending lock support, battery, door, and sound status are now first-class entities, along with full controls for auto-lock and lock mode. This integration should have all of the original features for non U-Bolt Pro locks, *plus* full support for the U-Bolt Pro locks and Ultraloq UL3-BT (SmartLockByBle) lever locks.
 
+## Native lock activity and unified user identification (activity beta)
+
+This fork adds native activity history to the existing local BLE controls. On the tested Ultraloq Bolt SE (API model `Bolt`, BT264, firmware 01.54.0043), it retrieves the lock's own activity records, identifies native fingerprint users, and distinguishes manual, automatic and Matter operations. Beta 5 adds experimental Lock Code Manager (LCM) correlation for Matter keypad users.
+
+| Operation | Identity source |
+| --- | --- |
+| Native fingerprint / PIN / keycard | Native BLE UID and cached U-tec username (fingerprint hardware-tested; PIN/keycard require validation) |
+| Matter PIN | Named LCM credential-use event correlated to a native Matter activity record |
+| Manual / automatic operation | Native BLE operation source, never guessed from a missing name |
+| Matter / remote operation without a named match | Operation source only; no invented username |
+
+### Activity entities
+
+Supported Bolt locks expose **Last Action**, **Last Unlock** and **Mapped Users**. Last Unlock retains the most recent unlock even after the door locks again. Mapped Users counts native cloud and manual UID mappings, not the separate Matter directory. Its attributes report cloud refresh status. Activity sensors persist across Home Assistant restarts.
+
+### Setup and usage
+
+Install the activity beta prerelease from [this fork](https://github.com/iceman73/ultraloq-ble-ha/releases) in HACS and restart Home Assistant. In Developer Tools → Actions, select the BLE device (not the Matter device) for each action below. Replace the example device ID and lock entity with your actual values.
+
+```yaml
+action: ultraloq_ble.refresh_activity_users
+data:
+  device_id: YOUR_BLE_DEVICE_ID
+```
+
+This read-only action returns native user names and UIDs. Native user discovery also runs at startup and every 24 hours for cloud-enabled entries. Unknown native credentials can request another refresh at most once every five minutes automatically. The manual action bypasses that rate limit. Successful refreshes replace the cloud directory; failures preserve the cache. Manual UID mappings take precedence.
+
+```yaml
+action: ultraloq_ble.set_activity_trigger
+data:
+  device_id: YOUR_BLE_DEVICE_ID
+  entity_id: lock.front_door_matter
+```
+
+Link the existing Matter lock to the BLE lock once. A lock-state transition schedules a BLE history read after five seconds, with one retry if the expected operation is absent. This is event-driven, not continuous activity polling. Omit `entity_id` to disable the link. No Lock Code Manager installation is required for native BLE activity.
+
+For Matter keypad identification, configure [Lock Code Manager](https://github.com/raman325/lock_code_manager) to manage the same Matter entity. Beta 5 listens for its modern `lock_code_manager_credential_used` and legacy `lock_code_manager_lock_state_changed` bus events. Modern events must identify the linked lock as both source and target, with PIN credential type. Legacy events must carry a positive slot and name. A named event is matched to an unambiguous native Matter record of the same operation within ten seconds; unmatched or ambiguous records remain unnamed. Native fingerprint identities and explicit manual operations are never overridden. No Matter slot-to-native-UID conversion is attempted. Names are obtained from actual use events, not a full enumeration of Matter users.
+
+```yaml
+action: ultraloq_ble.get_activity_logs
+data:
+  device_id: YOUR_BLE_DEVICE_ID
+  limit: 10
+```
+
+Returns one to ten records with timestamps, operation, source, UID, resolved name, and completeness/acknowledgement diagnostics. Matter's reserved administrator UID is not a personal identity. LCM-correlated rows retain the native Matter source and include `identity_source: lock_code_manager`. The integration retains a bounded set of correlation results and deduplication keys. New native activity emits `ultraloq_ble_lock_activity`; first history import does not replay old events. A late LCM name can update the sensors without emitting a duplicate activity event, so event consumers may initially see an unnamed record.
+
+Optional native UID override:
+
+```yaml
+action: ultraloq_ble.set_activity_user
+data:
+  device_id: YOUR_BLE_DEVICE_ID
+  user_id: 123456
+  name: Example User
+```
+
+Use an empty name to remove an override. Do not map reserved administrator IDs.
+
+### Privacy, offline operation and validation
+
+The new activity cache retains usernames, native IDs, timestamps and correlation metadata only; it does not persist PIN values, fingerprint templates or cloud session tokens from user discovery. Existing integration authentication/device metadata is unchanged. BLE reads use the existing authenticated connection. Username refresh uses the existing U-tec account over HTTPS; cached names remain usable offline. Matter/LCM correlation uses local HA events and does not require a cloud user refresh.
+
+Beta 4 was hardware-tested for complete history retrieval, native user discovery, historical fingerprint naming and automatic live fingerprint sensor updates for two users. Offline cache and newly added user testing remain outstanding. Beta 5 correlation is experimental pending physical Matter keypad tests. Activity history is currently enabled only for API model Bolt with BT264 framing; other models retain existing controls. Clock skew, rapid repeated operations, unavailable BLE, missing LCM events or differences in firmware event source can prevent correlation. No historical Matter names are reconstructed from events that occurred before the integration observed them.
+
 ## Requirements
 
 - Active (GATT) Bluetooth support in Home Assistant, whether through [your host's built in Bluetooth](https://www.home-assistant.io/integrations/bluetooth/), a [local USB adapter](https://a.co/d/09RioHgV), or an [ESPHome Bluetooth proxy](https://esphome.io/components/bluetooth_proxy/).
@@ -35,7 +100,11 @@ Entities currently exposed per lock (when supported by your lock):
 
 Actions:
 
-- `ultraloq_ble.refresh_locks`: refreshes cached lock metadata from the cloud and reloads the integration.
+- `ultraloq_ble.refresh_locks`: refreshes cached lock metadata from the cloud; reloads entries when needed.
+- `ultraloq_ble.get_activity_logs`: reads native BLE history with resolved usernames.
+- `ultraloq_ble.refresh_activity_users`: refreshes native UID/name mappings.
+- `ultraloq_ble.set_activity_user`: adds or removes a manual native UID override.
+- `ultraloq_ble.set_activity_trigger`: links an existing lock entity for event-driven activity reads and optional LCM correlation.
 - `ultraloq_ble.get_device_information`: queries all supported information from a selected lock over BLE.
 - `ultraloq_ble.set_device_time`: sets a selected lock's clock from Home Assistant's local time or a supplied date and time.
 - `ultraloq_ble.set_device_autolock`: configures auto-lock time, door-sensor mode, and enabled state, or sends a manual hex payload.
@@ -50,7 +119,7 @@ Important Bluetooth note:
 
 You can install using HACS:
 
-[![Open your Home Assistant instance and open a repository inside the Home Assistant Community Store.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=inventor7777&repository=ultraloq-ble-ha&category=integration)
+[![Open your Home Assistant instance and open a repository inside the Home Assistant Community Store.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=iceman73&repository=ultraloq-ble-ha&category=integration)
 
 Or manually:
 
@@ -85,6 +154,7 @@ This integration is designed so the cloud is used only when needed:
 - credential reauthentication
 - manual lock metadata refresh
 - optional Cloud Battery Level polling, only when explicitly enabled
+- native activity username discovery on supported Bolt locks when cloud access is enabled (startup, daily, and rate-limited unknown-user refresh)
 
 Normal operation such as:
 
