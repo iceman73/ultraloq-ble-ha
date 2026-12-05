@@ -188,7 +188,7 @@ def correlate_lcm(rows, events, existing, window=10):
     Keep the native key unchanged so repeat history reads cannot emit duplicates.
     """
     available = {activity_key(row): row for row in rows
-                 if row["operation_source"] == "matter" and activity_key(row) not in existing}
+                 if row["operation_source"] == "matter"}
     candidates = {}
     for idx, event in enumerate(events):
         when = datetime.fromisoformat(event["timestamp"])
@@ -199,6 +199,7 @@ def correlate_lcm(rows, events, existing, window=10):
     used = set()
     for idx, keys in candidates.items():
         if len(keys) == 1 and sum(keys[0] in other for other in candidates.values()) == 1:
-            matches[keys[0]] = events[idx]["name"]
+            if keys[0] not in existing:
+                matches[keys[0]] = events[idx]["name"]
             used.add(idx)
     return matches, used
