@@ -75,6 +75,8 @@ class ActivityStore:
         for row in (self.data["latest"], self.data["last_unlock"]):
             if row:
                 row["user_name"] = self.resolve_name(row)
+                if row["operation_source"] == "matter" and row["user_name"]:
+                    row["identity_source"] = "lock_code_manager"
 
     def _spawn(self, coroutine, title):
         task = self.entry.async_create_background_task(self.hass, coroutine, title)
