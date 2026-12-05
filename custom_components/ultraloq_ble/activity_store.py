@@ -17,7 +17,7 @@ import logging
 _LOGGER = logging.getLogger(__name__)
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
-from .utecio.activity import activity_key
+from .utecio.activity import activity_key, LCM_EVENTS, parse_lcm_event, correlate_lcm
 
 EVENT_ACTIVITY = "ultraloq_ble_lock_activity"
 
@@ -38,11 +38,14 @@ class ActivityStore:
         self.cloud_unsubscribe = None
         self.stopping = False
         self.unsubscribe = None
+        self.lcm_unsubscribes = []
+        self.pending_lcm = []
+        self.recent_rows = {}
         self.cancel_delay = None
         self.tasks = set()
         self.entry = None
         self.generation = 0
-        self.data = {"users": {}, "seen": [], "latest": None, "last_unlock": None, "trigger_entity": None, "cloud_users": {}, "cloud_refreshed_at": None, "cloud_status": "not_attempted"}
+        self.data = {"users": {}, "seen": [], "latest": None, "last_unlock": None, "trigger_entity": None, "cloud_users": {}, "cloud_refreshed_at": None, "cloud_status": "not_attempted", "lcm_names": {}}
 
     async def async_load(self):
         saved = await self.store.async_load()
@@ -61,6 +64,8 @@ class ActivityStore:
         return {**self.data["cloud_users"], **self.data["users"]}
 
     def resolve_name(self, row):
+        if row["operation_source"] == "matter":
+            return self.data["lcm_names"].get(activity_key(row))
         uid = row.get("user_id")
         if not uid or uid in (0xF0000000, 0xFFFFFFFF) or row["operation_source"] in ("manual", "auto_lock", "auto_unlock", "matter"):
             return None
@@ -136,10 +141,16 @@ class ActivityStore:
             self.unsubscribe = async_track_state_change_event(
                 self.hass, [entity], self._state_changed
             )
+            self.lcm_unsubscribes = [self.hass.bus.async_listen(kind, self._lcm_event) for kind in LCM_EVENTS]
 
     @callback
     def stop_trigger(self):
         self.generation += 1
+        for unsubscribe in self.lcm_unsubscribes:
+            unsubscribe()
+        self.lcm_unsubscribes.clear()
+        self.pending_lcm.clear()
+        self.recent_rows.clear()
         if self.unsubscribe:
             self.unsubscribe()
             self.unsubscribe = None
@@ -163,16 +174,56 @@ class ActivityStore:
         self.start_trigger(self.entry)
 
     @callback
+    def _lcm_event(self, event):
+        entity = self.data.get("trigger_entity")
+        parsed = parse_lcm_event(event.event_type, event.data, entity, event.time_fired)
+        if parsed and not self.stopping:
+            self._spawn(self._accept_lcm(parsed, entity), "Ultraloq LCM correlation")
+
+    def _correlate(self, records):
+        now = dt_util.utcnow()
+        for row in records:
+            if abs((now - datetime.fromisoformat(row["timestamp"])).total_seconds()) <= 60:
+                self.recent_rows[activity_key(row)] = dict(row)
+        self.recent_rows = {key: row for key, row in self.recent_rows.items()
+                            if abs((now - datetime.fromisoformat(row["timestamp"])).total_seconds()) <= 60}
+        self.pending_lcm = [item for item in self.pending_lcm
+                            if abs((now - datetime.fromisoformat(item["timestamp"])).total_seconds()) <= 60]
+        matches, used = correlate_lcm(self.recent_rows.values(), self.pending_lcm, self.data["lcm_names"])
+        self.data["lcm_names"].update(matches)
+        self.data["lcm_names"] = dict(list(self.data["lcm_names"].items())[-256:])
+        self.pending_lcm = [item for idx, item in enumerate(self.pending_lcm) if idx not in used]
+        return bool(matches)
+
+    async def _accept_lcm(self, parsed, entity):
+        async with self.mutex:
+            if self.stopping or entity != self.data.get("trigger_entity"):
+                return
+            if parsed not in self.pending_lcm:
+                self.pending_lcm.append(parsed)
+                self.pending_lcm = self.pending_lcm[-32:]
+            if self._correlate([]):
+                self._update_cached_names()
+                await self.store.async_save(self.data)
+                async_dispatcher_send(self.hass, activity_signal(self.lock))
+                return
+        # A named keypad use can occur without a state transition.
+        if not self.cancel_delay:
+            self._schedule_refresh(parsed["operation"], datetime.fromisoformat(parsed["timestamp"]))
+
+    @callback
     def _state_changed(self, event):
         old, new = event.data.get("old_state"), event.data.get("new_state")
         if not old or not new or new.state not in ("locked", "unlocked") or old.state == new.state or old.state in ("unknown", "unavailable"):
             return
+        self._schedule_refresh("lock" if new.state == "locked" else "unlock", new.last_changed)
+
+    @callback
+    def _schedule_refresh(self, expected, timestamp):
         self.generation += 1
         if self.cancel_delay:
             self.cancel_delay()
         generation = self.generation
-        expected = "lock" if new.state == "locked" else "unlock"
-        timestamp = new.last_changed
         @callback
         def launch(_now):
             self.cancel_delay = None
@@ -217,8 +268,12 @@ class ActivityStore:
     async def async_process(self, result, device_id):
         async with self.mutex:
             records = result["records"]
+            self._correlate(records)
+            self._update_cached_names()
             for row in records:
                 row["user_name"] = self.resolve_name(row)
+                if row["operation_source"] == "matter" and row["user_name"]:
+                    row["identity_source"] = "lock_code_manager"
             seen = set(self.data["seen"])
             fresh = []
             initialized = self.data["latest"] is not None
@@ -245,7 +300,7 @@ class ActivityStore:
             async_dispatcher_send(self.hass, activity_signal(self.lock))
             for row in fresh:
                 self.hass.bus.async_fire(EVENT_ACTIVITY, {"device_id": device_id, **row})
-            result["username_source"] = "local_and_cloud_uid_cache"
+            result["username_source"] = "local_and_cloud_uid_cache_and_lcm"
             result["cloud_user_status"] = self.data["cloud_status"]
             result["new_events"] = len(fresh)
             return result
