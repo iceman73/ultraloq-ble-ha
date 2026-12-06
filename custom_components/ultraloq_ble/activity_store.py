@@ -17,7 +17,10 @@ import logging
 _LOGGER = logging.getLogger(__name__)
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
-from .utecio.activity import activity_key, LCM_EVENTS, parse_lcm_event, correlate_lcm
+from .utecio.activity import (
+    activity_key, LCM_EVENTS, parse_lcm_event, correlate_lcm,
+    command_origin, correlate_commands, activity_origin,
+)
 
 EVENT_ACTIVITY = "ultraloq_ble_lock_activity"
 
@@ -40,12 +43,16 @@ class ActivityStore:
         self.unsubscribe = None
         self.lcm_unsubscribes = []
         self.pending_lcm = []
+        self.context_unsubscribes = []
+        self.automation_contexts = {}
+        self.command_contexts = []
+        self.pending_commands = []
         self.recent_rows = {}
         self.cancel_delay = None
         self.tasks = set()
         self.entry = None
         self.generation = 0
-        self.data = {"users": {}, "seen": [], "latest": None, "last_unlock": None, "trigger_entity": None, "cloud_users": {}, "cloud_refreshed_at": None, "cloud_status": "not_attempted", "lcm_names": {}}
+        self.data = {"users": {}, "seen": [], "latest": None, "last_unlock": None, "trigger_entity": None, "cloud_users": {}, "cloud_refreshed_at": None, "cloud_status": "not_attempted", "lcm_names": {}, "command_origins": {}}
 
     async def async_load(self):
         saved = await self.store.async_load()
@@ -53,6 +60,7 @@ class ActivityStore:
             self.data.update(saved)
         self.lock.last_activity = self.data["latest"]
         self.lock.last_unlock = self.data["last_unlock"]
+        self._update_cached_names()
 
     @property
     def cloud_enabled(self):
@@ -71,12 +79,16 @@ class ActivityStore:
             return None
         return self.names.get(str(uid))
 
+    def _decorate(self, row):
+        row["user_name"] = self.resolve_name(row)
+        if row["operation_source"] == "matter" and row["user_name"]:
+            row["identity_source"] = "lock_code_manager"
+        row.update(activity_origin(row, self.data["command_origins"].get(activity_key(row))))
+
     def _update_cached_names(self):
         for row in (self.data["latest"], self.data["last_unlock"]):
             if row:
-                row["user_name"] = self.resolve_name(row)
-                if row["operation_source"] == "matter" and row["user_name"]:
-                    row["identity_source"] = "lock_code_manager"
+                self._decorate(row)
 
     def _spawn(self, coroutine, title):
         task = self.entry.async_create_background_task(self.hass, coroutine, title)
@@ -144,6 +156,10 @@ class ActivityStore:
                 self.hass, [entity], self._state_changed
             )
             self.lcm_unsubscribes = [self.hass.bus.async_listen(kind, self._lcm_event) for kind in LCM_EVENTS]
+            self.context_unsubscribes = [
+                self.hass.bus.async_listen("automation_triggered", self._automation_triggered),
+                self.hass.bus.async_listen("call_service", self._command_called),
+            ]
 
     @callback
     def stop_trigger(self):
@@ -151,6 +167,12 @@ class ActivityStore:
         for unsubscribe in self.lcm_unsubscribes:
             unsubscribe()
         self.lcm_unsubscribes.clear()
+        for unsubscribe in self.context_unsubscribes:
+            unsubscribe()
+        self.context_unsubscribes.clear()
+        self.automation_contexts.clear()
+        self.command_contexts.clear()
+        self.pending_commands.clear()
         self.pending_lcm.clear()
         self.recent_rows.clear()
         if self.unsubscribe:
@@ -195,7 +217,14 @@ class ActivityStore:
         self.data["lcm_names"].update(matches)
         self.data["lcm_names"] = dict(list(self.data["lcm_names"].items())[-256:])
         self.pending_lcm = [item for idx, item in enumerate(self.pending_lcm) if idx not in used]
-        return bool(matches)
+        self.pending_commands = [item for item in self.pending_commands
+                                 if abs((now - datetime.fromisoformat(item["timestamp"])).total_seconds()) <= 60]
+        origins, consumed = correlate_commands(self.recent_rows.values(), self.pending_commands,
+                                               self.data["command_origins"])
+        self.data["command_origins"].update(origins)
+        self.data["command_origins"] = dict(list(self.data["command_origins"].items())[-256:])
+        self.pending_commands = [item for idx, item in enumerate(self.pending_commands) if idx not in consumed]
+        return bool(matches or origins)
 
     async def _accept_lcm(self, parsed, entity):
         async with self.mutex:
@@ -214,11 +243,59 @@ class ActivityStore:
             self._schedule_refresh(parsed["operation"], datetime.fromisoformat(parsed["timestamp"]))
 
     @callback
+    def _automation_triggered(self, event):
+        entity = event.data.get("entity_id")
+        if not isinstance(entity, str) or not entity.startswith("automation."):
+            return
+        state = self.hass.states.get(entity)
+        self.automation_contexts[event.context.id] = {
+            "automation_entity_id": entity,
+            "automation_name": event.data.get("name") or (state.name if state else entity),
+        }
+        # Long-running automations can issue commands later; bound by count.
+        self.automation_contexts = dict(list(self.automation_contexts.items())[-512:])
+
+    @callback
+    def _command_called(self, event):
+        data = event.data
+        if data.get("domain") != "lock" or data.get("service") not in ("lock", "unlock"):
+            return
+        targets = data.get("service_data", {}).get("entity_id", [])
+        if isinstance(targets, str):
+            targets = [targets]
+        if not isinstance(targets, (list, tuple)) or self.data.get("trigger_entity") not in targets:
+            return
+        context = event.context
+        origin = command_origin((context.id, context.parent_id), context.user_id,
+                                self.automation_contexts)
+        if not origin:
+            return
+        now = event.time_fired
+        self.command_contexts = [item for item in self.command_contexts
+                                 if 0 <= (now - item["time"]).total_seconds() <= 60]
+        self.command_contexts.append({"context_id": context.id, "time": now,
+                                      "operation": data["service"], "origin": origin})
+        self.command_contexts = self.command_contexts[-32:]
+
+    @callback
     def _state_changed(self, event):
         old, new = event.data.get("old_state"), event.data.get("new_state")
         if not old or not new or new.state not in ("locked", "unlocked") or old.state == new.state or old.state in ("unknown", "unavailable"):
             return
-        self._schedule_refresh("lock" if new.state == "locked" else "unlock", new.last_changed)
+        operation = "lock" if new.state == "locked" else "unlock"
+        context = new.context
+        # Require a matching explicit lock service call and shared context.
+        candidates = [item for item in self.command_contexts
+                      if item["operation"] == operation
+                      and item["context_id"] in (context.id, context.parent_id)
+                      and 0 <= (new.last_changed - item["time"]).total_seconds() <= 30]
+        if len(candidates) == 1:
+            item = candidates[0]
+            self.command_contexts.remove(item)
+            self.pending_commands.append({"timestamp": new.last_changed.isoformat(),
+                                          "operation": operation, "origin": item["origin"]})
+            self.pending_commands = self.pending_commands[-32:]
+        self._schedule_refresh(operation, new.last_changed)
 
     @callback
     def _schedule_refresh(self, expected, timestamp):
@@ -273,9 +350,7 @@ class ActivityStore:
             self._correlate(records)
             self._update_cached_names()
             for row in records:
-                row["user_name"] = self.resolve_name(row)
-                if row["operation_source"] == "matter" and row["user_name"]:
-                    row["identity_source"] = "lock_code_manager"
+                self._decorate(row)
             seen = set(self.data["seen"])
             fresh = []
             initialized = self.data["latest"] is not None
