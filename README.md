@@ -68,6 +68,22 @@ data:
 
 Use an empty name to remove an override. Do not map reserved administrator IDs.
 
+### Automation versus internal auto-lock (Beta 6)
+
+With the existing Matter trigger entity configured, Last Action and Last Unlock distinguish a verified Home Assistant automation from the lock's own auto-lock operation.
+
+| Example sensor state | Meaning |
+| --- | --- |
+| Locked Automatically | Native lock auto-lock source |
+| Locked by Automation: Night Lock | Matching HA automation, lock service call and state context |
+| Locked via App | Matching authenticated HA user command |
+| Locked via Matter | Matter operation without verified attribution |
+| Unlocked by Guest | Named credential; takes precedence over command attribution |
+
+The sensors and activity records expose `initiated_by` (automation, ha_user, device, manual, credential or unknown), `automation_name`, `automation_entity_id`, `is_automation` and `is_auto_lock`. The original `operation_source` is preserved. False automation flags mean no verified automation attribution, not proof that an external automation was absent.
+
+Beta 6 observes HA automation_triggered and call_service events. It requires an explicit lock.lock or lock.unlock entity target matching the linked Matter lock, a matching state transition context within 30 seconds, and a unique native Matter record within ten seconds of that transition. It does not attribute operations solely from timestamps or parent IDs. Native manual, auto-lock and named credentials take precedence. Context loss, area/device-only targets, indirect scripts or external controllers may leave the source as Matter. HA user attribution does not prove which frontend or API client was used. No additional configuration is necessary for explicit entity-targeted calls. Attribution is experimental until hardware tested.
+
 ### Privacy, offline operation and validation
 
 The new activity cache retains usernames, native IDs, timestamps and correlation metadata only; it does not persist PIN values, fingerprint templates or cloud session tokens from user discovery. Existing integration authentication/device metadata is unchanged. BLE reads use the existing authenticated connection. Username refresh uses the existing U-tec account over HTTPS; cached names remain usable offline. Matter/LCM correlation uses local HA events and does not require a cloud user refresh.
