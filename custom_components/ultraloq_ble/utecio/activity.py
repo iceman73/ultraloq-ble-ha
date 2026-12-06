@@ -122,6 +122,11 @@ def activity_label(row: Mapping) -> str:
         return verb + " by " + name
     if source in ("fingerprint", "pin", "keycard"):
         return verb + " by Unknown User"
+    if source == "matter" and row.get("initiated_by") == "automation":
+        name = row.get("automation_name")
+        return (verb + " by Automation" + (": " + name if name else ""))[:255]
+    if source == "matter" and row.get("initiated_by") == "ha_user":
+        return verb + " via App"
     return verb + " via " + {"matter": "Matter", "app": "App"}.get(source, source.replace("_", " ").title())
 
 
@@ -203,3 +208,57 @@ def correlate_lcm(rows, events, existing, window=10):
                 matches[keys[0]] = events[idx]["name"]
             used.add(idx)
     return matches, used
+
+
+def command_origin(context_ids, user_id, automations):
+    """Require an observed automation context, not just an arbitrary parent ID."""
+    matches = [automations[key] for key in context_ids if key and key in automations]
+    if matches:
+        # Closest known automation context wins.
+        return {"initiated_by": "automation", **matches[0]}
+    if user_id:
+        return {"initiated_by": "ha_user"}
+    return None
+
+
+def correlate_commands(rows, observations, existing, window=10):
+    """Correlate a context-verified command/state transition to unique Matter history."""
+    available = {activity_key(row): row for row in rows
+                 if row["operation_source"] == "matter"}
+    candidates = {}
+    for idx, event in enumerate(observations):
+        when = datetime.fromisoformat(event["timestamp"])
+        candidates[idx] = [key for key, row in available.items()
+                           if row["operation"] == event["operation"]
+                           and abs((datetime.fromisoformat(row["timestamp"]) - when).total_seconds()) <= window]
+    matches, used = {}, set()
+    for idx, keys in candidates.items():
+        if len(keys) == 1 and sum(keys[0] in other for other in candidates.values()) == 1:
+            if keys[0] not in existing:
+                matches[keys[0]] = observations[idx]["origin"]
+            used.add(idx)
+    return matches, used
+
+
+def activity_origin(row, origin=None):
+    """Keep attribution separate from the native source and deduplication key."""
+    source = row["operation_source"]
+    initiated_by = "unknown"
+    automation = {}
+    if source in ("auto_lock", "auto_unlock"):
+        initiated_by = "device"
+    elif source == "manual":
+        initiated_by = "manual"
+    elif row.get("user_name") or source in ("fingerprint", "pin", "keycard"):
+        initiated_by = "credential"
+    elif source == "matter" and origin and row["operation"] in ("lock", "unlock"):
+        initiated_by = origin["initiated_by"]
+        if initiated_by == "automation":
+            automation = origin
+    return {
+        "initiated_by": initiated_by,
+        "automation_name": automation.get("automation_name"),
+        "automation_entity_id": automation.get("automation_entity_id"),
+        "is_automation": initiated_by == "automation",
+        "is_auto_lock": source == "auto_lock" and row["operation"] == "lock",
+    }
