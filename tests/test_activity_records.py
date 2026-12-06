@@ -156,5 +156,54 @@ class ActivityTests(unittest.TestCase):
         self.assertEqual(activity.correlate_lcm([matter], [event], {}), ({}, set()))
 
 
+    def test_automation_context(self):
+        known = {"run": {"automation_name": "Night Lock", "automation_entity_id": "automation.night_lock"}}
+        origin = activity.command_origin(("child", "run"), None, known)
+        self.assertEqual(origin["initiated_by"], "automation")
+        self.assertEqual(origin["automation_name"], "Night Lock")
+        self.assertIsNone(activity.command_origin(("child", "unrelated"), None, known))
+        self.assertEqual(activity.command_origin(("child",), "user", known), {"initiated_by": "ha_user"})
+
+    def test_automation_labels(self):
+        row = self.record("lock", 21).normalize({})
+        row.update(activity.activity_origin(row, {"initiated_by": "automation", "automation_name": "Night Lock"}))
+        self.assertEqual(activity.activity_label(row), "Locked by Automation: Night Lock")
+        self.assertTrue(row["is_automation"])
+        self.assertFalse(row["is_auto_lock"])
+        row.update(activity.activity_origin(row, {"initiated_by": "ha_user"}))
+        self.assertEqual(activity.activity_label(row), "Locked via App")
+
+    def test_internal_auto_lock_priority(self):
+        row = self.record("lock", 6).normalize({})
+        row.update(activity.activity_origin(row, {"initiated_by": "automation"}))
+        self.assertEqual(activity.activity_label(row), "Locked Automatically")
+        self.assertTrue(row["is_auto_lock"])
+        self.assertFalse(row["is_automation"])
+
+    def test_credential_priority(self):
+        row = self.record(source=21).normalize({})
+        row["user_name"] = "Guest"
+        row.update(activity.activity_origin(row, {"initiated_by": "automation"}))
+        self.assertEqual(activity.activity_label(row), "Unlocked by Guest")
+        self.assertFalse(row["is_automation"])
+
+    def test_command_matching(self):
+        matter = self.record(source=21).normalize({})
+        manual = self.record("unlocked", 7).normalize({})
+        origin = {"initiated_by": "automation"}
+        event = {"timestamp": matter["timestamp"], "operation": "unlock", "origin": origin}
+        self.assertEqual(activity.correlate_commands([matter, manual], [event], {}),
+                         ({activity.activity_key(matter): origin}, {0}))
+        self.assertEqual(activity.correlate_commands([manual], [event], {}), ({}, set()))
+        self.assertEqual(activity.correlate_commands([matter], [event, event], {}), ({}, set()))
+
+    def test_unknown_matter_not_automation(self):
+        row = self.record("lock", 21).normalize({})
+        row.update(activity.activity_origin(row))
+        self.assertEqual(activity.activity_label(row), "Locked via Matter")
+        self.assertFalse(row["is_automation"])
+        self.assertFalse(row["is_auto_lock"])
+
+
 if __name__ == "__main__":
     unittest.main()
