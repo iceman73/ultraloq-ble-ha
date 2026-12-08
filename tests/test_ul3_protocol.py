@@ -102,8 +102,19 @@ ordered = [
     node for node in response_cls.body if getattr(node, "name", None) in wanted_names
 ]
 
+# Use the real command enum without importing BLE or Home Assistant dependencies.
+enum_source = (ROOT / "custom_components/ultraloq_ble/utecio/enums.py").read_text()
+command_enum = next(node for node in ast.parse(enum_source).body
+                    if isinstance(node, ast.ClassDef) and node.name == "BLECommandCode")
+enum_ns = {"Enum": Enum}
+from enum import IntEnum
+enum_ns["IntEnum"] = IntEnum
+exec(compile(ast.Module([command_enum], []), __file__, "exec"), enum_ns)
+BLECommandCode = enum_ns["BLECommandCode"]
+
 ns: dict = {
     "BleResponseCode": BleResponseCode,
+    "BLECommandCode": BLECommandCode,
     "Any": object,
     "logger": MagicMock(),
     "BATTERY_LEVEL": {-1: "Depleted", 0: "Replace", 1: "Low", 2: "Medium", 3: "High"},
