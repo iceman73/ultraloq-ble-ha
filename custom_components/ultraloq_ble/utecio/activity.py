@@ -262,3 +262,46 @@ def activity_origin(row, origin=None):
         "is_automation": initiated_by == "automation",
         "is_auto_lock": source == "auto_lock" and row["operation"] == "lock",
     }
+
+
+def direct_activity(transition, lcm_events, transitions, window=5):
+    """Resolve a real state transition without a BLE read when evidence is unique."""
+    when = datetime.fromisoformat(transition["timestamp"])
+    def nearby(event, state):
+        return (event["operation"] == state["operation"]
+                and abs((datetime.fromisoformat(event["timestamp"]) -
+                         datetime.fromisoformat(state["timestamp"])).total_seconds()) <= window)
+    candidates = [event for event in lcm_events if nearby(event, transition)]
+    names = {event["name"] for event in candidates}
+    if candidates and (len(names) != 1 or any(
+        sum(nearby(event, state) for state in transitions) != 1 for event in candidates
+    )):
+        return None
+    origin = transition.get("origin")
+    if not candidates and not origin:
+        return None
+    row = {"record_id": None, "record_index": None, "timestamp": when.isoformat(),
+           "operation": transition["operation"], "operation_source": "matter",
+           "user_id": None, "user_name": next(iter(names)) if candidates else None,
+           "activity_source": "matter_lcm" if candidates else "matter_context",
+           "transition_id": transition["id"]}
+    if candidates:
+        row["identity_source"] = "lock_code_manager"
+    row.update(activity_origin(row, origin))
+    return row
+
+
+def match_direct_history(rows, direct_rows, window=5):
+    """Only reconcile unique same-operation Matter records; never native biometrics."""
+    candidates = {}
+    for row in rows:
+        if row["operation_source"] != "matter":
+            continue
+        when = datetime.fromisoformat(row["timestamp"])
+        candidates[activity_key(row)] = [direct for direct in direct_rows
+            if direct["operation"] == row["operation"]
+            and abs((when - datetime.fromisoformat(direct["timestamp"])).total_seconds()) <= window]
+    return {key: matches[0] for key, matches in candidates.items()
+            if len(matches) == 1 and sum(
+                any(item["transition_id"] == matches[0]["transition_id"] for item in others)
+                for others in candidates.values()) == 1}
