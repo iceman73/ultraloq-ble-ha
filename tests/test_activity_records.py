@@ -205,5 +205,43 @@ class ActivityTests(unittest.TestCase):
         self.assertFalse(row["is_auto_lock"])
 
 
+    def test_direct_named_lcm(self):
+        transition = {"id": "one", "timestamp": self.record().timestamp.isoformat(),
+                      "operation": "unlock", "origin": None}
+        event = {"timestamp": transition["timestamp"], "operation": "unlock", "name": "Guest"}
+        row = activity.direct_activity(transition, [event], [transition])
+        self.assertEqual(activity.activity_label(row), "Unlocked by Guest")
+        self.assertEqual(row["activity_source"], "matter_lcm")
+        self.assertIsNone(row["user_id"])
+
+    def test_direct_automation(self):
+        transition = {"id": "one", "timestamp": self.record().timestamp.isoformat(),
+                      "operation": "lock", "origin": {"initiated_by": "automation", "automation_name": "Night Lock"}}
+        row = activity.direct_activity(transition, [], [transition])
+        self.assertEqual(activity.activity_label(row), "Locked by Automation: Night Lock")
+        self.assertTrue(row["is_automation"])
+
+    def test_unknown_transition_needs_ble(self):
+        transition = {"id": "one", "timestamp": self.record().timestamp.isoformat(),
+                      "operation": "unlock", "origin": None}
+        self.assertIsNone(activity.direct_activity(transition, [], [transition]))
+
+    def test_ambiguous_lcm_needs_ble(self):
+        transition = {"id": "one", "timestamp": self.record().timestamp.isoformat(),
+                      "operation": "unlock", "origin": None}
+        event = {"timestamp": transition["timestamp"], "operation": "unlock", "name": "Guest"}
+        self.assertIsNone(activity.direct_activity(transition, [event, {**event, "name": "Other"}], [transition]))
+        self.assertIsNone(activity.direct_activity(transition, [event], [transition, {**transition, "id": "two"}]))
+
+    def test_direct_history_alias(self):
+        matter = self.record(source=21).normalize({})
+        native = self.record().normalize({})
+        transition = {"id": "one", "timestamp": matter["timestamp"], "operation": "unlock",
+                      "origin": {"initiated_by": "ha_user"}}
+        row = activity.direct_activity(transition, [], [transition])
+        self.assertEqual(activity.match_direct_history([matter, native], [row]), {activity.activity_key(matter): row})
+        self.assertEqual(activity.match_direct_history([matter], [row, {**row, "transition_id": "two"}]), {})
+
+
 if __name__ == "__main__":
     unittest.main()
