@@ -20,6 +20,14 @@ This fork adds native activity history to the existing local BLE controls. On th
 | Manual / automatic operation | Native BLE operation source, never guessed from a missing name |
 | Matter / remote operation without a named match | Operation source only; no invented username |
 
+### Matter-first activity (Beta 7)
+
+Confirmed Matter operations no longer require an activity-history BLE connection. With the existing linked Matter entity, a real lock-state transition waits three seconds for a named Lock Code Manager credential event. A unique matching LCM name, or an explicitly context-verified HA lock command, updates Last Action / Last Unlock directly. LCM helper changes without a state transition do not generate independent activity.
+
+Unresolved transitions (including apparent manual operations that could be fingerprints) use BLE history as fallback, with up to three attempts, 5/10-second retry delays and ten records per read. Separate transitions are retained rather than canceling the previous transition. No periodic activity polling is introduced. Existing integration status/battery polling is unchanged. Native auto-lock and manual operations are identified by BLE unless independently verified by a future Matter source adapter; raw Matter operation-source codes are not assumed reliable on this hardware.
+
+Direct activity records have `activity_source: matter_lcm` or `matter_context`, a transition ID, and no fabricated BLE record index or native UID. BLE activity records have `activity_source: ble`. A later manual or fallback history read reconciles unique matching Matter records within five seconds without emitting a duplicate event. Timing ambiguity, clock skew, repeated same-operation events and missed Matter transitions can prevent reconciliation; manual history retrieval remains available. Direct events use HA transition time, not a hardware timestamp. Beta 7 requires live validation of the no-BLE path and fallback behavior.
+
 ### Activity entities
 
 Supported Bolt locks expose **Last Action**, **Last Unlock** and **Mapped Users**. Last Unlock retains the most recent unlock even after the door locks again. Mapped Users counts native cloud and manual UID mappings, not the separate Matter directory. Its attributes report cloud refresh status. Activity sensors persist across Home Assistant restarts.
@@ -43,9 +51,9 @@ data:
   entity_id: lock.front_door_matter
 ```
 
-Link the existing Matter lock to the BLE lock once. A lock-state transition schedules a BLE history read after five seconds, with one retry if the expected operation is absent. This is event-driven, not continuous activity polling. Omit `entity_id` to disable the link. No Lock Code Manager installation is required for native BLE activity.
+Link the existing Matter lock to the BLE lock once. In Beta 7, a lock-state transition first attempts direct Matter/LCM attribution, falling back to BLE only when unresolved. This is event-driven, not continuous activity polling. Omit `entity_id` to disable the link. No Lock Code Manager installation is required for native BLE activity.
 
-For Matter keypad identification, configure [Lock Code Manager](https://github.com/raman325/lock_code_manager) to manage the same Matter entity. Beta 5 listens for its modern `lock_code_manager_credential_used` and legacy `lock_code_manager_lock_state_changed` bus events. Modern events must identify the linked lock as both source and target, with PIN credential type. Legacy events must carry a positive slot and name. A named event is matched to an unambiguous native Matter record of the same operation within ten seconds; unmatched or ambiguous records remain unnamed. Native fingerprint identities and explicit manual operations are never overridden. No Matter slot-to-native-UID conversion is attempted. Names are obtained from actual use events, not a full enumeration of Matter users.
+For Matter keypad identification, configure [Lock Code Manager](https://github.com/raman325/lock_code_manager) to manage the same Matter entity. Beta 5 listens for its modern `lock_code_manager_credential_used` and legacy `lock_code_manager_lock_state_changed` bus events. Modern events must identify the linked lock as both source and target, with PIN credential type. Legacy events must carry a positive slot and name. A named event can resolve an unambiguous matching state transition directly (Beta 7); unresolved activity may be correlated with native Matter history. Unmatched or ambiguous records remain unnamed. Native fingerprint identities and explicit manual operations are never overridden. No Matter slot-to-native-UID conversion is attempted. Names are obtained from actual use events, not a full enumeration of Matter users.
 
 ```yaml
 action: ultraloq_ble.get_activity_logs
@@ -82,7 +90,7 @@ With the existing Matter trigger entity configured, Last Action and Last Unlock 
 
 The sensors and activity records expose `initiated_by` (automation, ha_user, device, manual, credential or unknown), `automation_name`, `automation_entity_id`, `is_automation` and `is_auto_lock`. The original `operation_source` is preserved. False automation flags mean no verified automation attribution, not proof that an external automation was absent.
 
-Beta 6 observes HA automation_triggered and call_service events. It requires an explicit lock.lock or lock.unlock entity target matching the linked Matter lock, a matching state transition context within 30 seconds, and a unique native Matter record within ten seconds of that transition. It does not attribute operations solely from timestamps or parent IDs. Native manual, auto-lock and named credentials take precedence. Context loss, area/device-only targets, indirect scripts or external controllers may leave the source as Matter. HA user attribution does not prove which frontend or API client was used. No additional configuration is necessary for explicit entity-targeted calls. Attribution is experimental until hardware tested.
+Beta 6 observes HA automation_triggered and call_service events. It requires an explicit lock.lock or lock.unlock entity target matching the linked Matter lock and a matching state transition context within 30 seconds. Beta 7 can use that verified transition directly without BLE. It does not attribute operations solely from timestamps or parent IDs. Native manual, auto-lock and named credentials take precedence. Context loss, area/device-only targets, indirect scripts or external controllers may leave the source as Matter. HA user attribution does not prove which frontend or API client was used. No additional configuration is necessary for explicit entity-targeted calls. Attribution is experimental until hardware tested.
 
 ### Privacy, offline operation and validation
 
