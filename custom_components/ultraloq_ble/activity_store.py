@@ -20,6 +20,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_send
 from .utecio.activity import (
     activity_key, LCM_EVENTS, parse_lcm_event, correlate_lcm,
     command_origin, correlate_commands, activity_origin,
+    direct_activity, match_direct_history,
 )
 
 EVENT_ACTIVITY = "ultraloq_ble_lock_activity"
@@ -47,12 +48,15 @@ class ActivityStore:
         self.automation_contexts = {}
         self.command_contexts = []
         self.pending_commands = []
+        self.transitions = []
+        self.transition_tasks = {}
+        self.fallback_mutex = asyncio.Lock()
         self.recent_rows = {}
         self.cancel_delay = None
         self.tasks = set()
         self.entry = None
         self.generation = 0
-        self.data = {"users": {}, "seen": [], "latest": None, "last_unlock": None, "trigger_entity": None, "cloud_users": {}, "cloud_refreshed_at": None, "cloud_status": "not_attempted", "lcm_names": {}, "command_origins": {}}
+        self.data = {"users": {}, "seen": [], "latest": None, "last_unlock": None, "trigger_entity": None, "cloud_users": {}, "cloud_refreshed_at": None, "cloud_status": "not_attempted", "lcm_names": {}, "command_origins": {}, "direct_rows": [], "direct_aliases": {}}
 
     async def async_load(self):
         saved = await self.store.async_load()
@@ -80,6 +84,8 @@ class ActivityStore:
         return self.names.get(str(uid))
 
     def _decorate(self, row):
+        if row.get("activity_source") in ("matter_lcm", "matter_context"):
+            return
         row["user_name"] = self.resolve_name(row)
         if row["operation_source"] == "matter" and row["user_name"]:
             row["identity_source"] = "lock_code_manager"
@@ -173,6 +179,10 @@ class ActivityStore:
         self.automation_contexts.clear()
         self.command_contexts.clear()
         self.pending_commands.clear()
+        self.transitions.clear()
+        for cancel in self.transition_tasks.values():
+            cancel()
+        self.transition_tasks.clear()
         self.pending_lcm.clear()
         self.recent_rows.clear()
         if self.unsubscribe:
@@ -238,9 +248,7 @@ class ActivityStore:
                 await self.store.async_save(self.data)
                 async_dispatcher_send(self.hass, activity_signal(self.lock))
                 return
-        # A named keypad use can occur without a state transition.
-        if not self.cancel_delay:
-            self._schedule_refresh(parsed["operation"], datetime.fromisoformat(parsed["timestamp"]))
+        # Require a real state transition; helper updates alone are not activity.
 
     @callback
     def _automation_triggered(self, event):
@@ -289,13 +297,62 @@ class ActivityStore:
                       if item["operation"] == operation
                       and item["context_id"] in (context.id, context.parent_id)
                       and 0 <= (new.last_changed - item["time"]).total_seconds() <= 30]
+        origin = None
         if len(candidates) == 1:
             item = candidates[0]
+            origin = item["origin"]
             self.command_contexts.remove(item)
             self.pending_commands.append({"timestamp": new.last_changed.isoformat(),
                                           "operation": operation, "origin": item["origin"]})
             self.pending_commands = self.pending_commands[-32:]
-        self._schedule_refresh(operation, new.last_changed)
+        transition = {"id": context.id + ":" + new.last_changed.isoformat(),
+                      "timestamp": new.last_changed.isoformat(), "operation": operation,
+                      "origin": origin}
+        now = dt_util.utcnow()
+        self.transitions = [item for item in self.transitions
+                            if abs((now - datetime.fromisoformat(item["timestamp"])).total_seconds()) <= 60]
+        self.transitions.append(transition)
+        generation = self.generation
+        @callback
+        def launch(_now):
+            self.transition_tasks.pop(transition["id"], None)
+            self._spawn(self._resolve_transition(transition, generation), "Ultraloq Matter-first activity")
+        self.transition_tasks[transition["id"]] = async_call_later(self.hass, 3, launch)
+
+    async def _resolve_transition(self, transition, generation):
+        if self.stopping or generation != self.generation:
+            return
+        device = dr.async_get(self.hass).async_get_device(
+            identifiers={("ultraloq_ble", self.lock.mac_uuid)}
+        )
+        if not device:
+            return
+        async with self.mutex:
+            row = direct_activity(transition, self.pending_lcm, self.transitions)
+            if row:
+                direct_rows = self.data["direct_rows"]
+                if any(item["transition_id"] == row["transition_id"] for item in direct_rows):
+                    return
+                direct_rows.append(dict(row))
+                self.data["direct_rows"] = direct_rows[-256:]
+                when = datetime.fromisoformat(row["timestamp"])
+                for key, attribute in (("latest", "last_activity"), ("last_unlock", "last_unlock")):
+                    if key == "last_unlock" and row["operation"] != "unlock":
+                        continue
+                    previous = self.data[key]
+                    if previous is None or when >= datetime.fromisoformat(previous["timestamp"]):
+                        self.data[key] = dict(row)
+                        setattr(self.lock, attribute, self.data[key])
+                await self.store.async_save(self.data)
+                async_dispatcher_send(self.hass, activity_signal(self.lock))
+                self.hass.bus.async_fire(EVENT_ACTIVITY, {"device_id": device.id, **row})
+                return
+        # Each unresolved transition retains its own bounded retry, serialized per lock.
+        async with self.fallback_mutex:
+            if self.stopping or generation != self.generation:
+                return
+            await self._refresh(generation, transition["operation"],
+                                datetime.fromisoformat(transition["timestamp"]))
 
     @callback
     def _schedule_refresh(self, expected, timestamp):
@@ -320,19 +377,19 @@ class ActivityStore:
         )
         if not device:
             return
-        for attempt in range(2):
+        for attempt in range(3):
             if generation != self.generation:
                 return
             try:
-                result = await self.async_read(5, device.id)
+                result = await self.async_read(10, device.id)
                 if any(row["operation"] == expected and
                        abs((datetime.fromisoformat(row["timestamp"]) - timestamp).total_seconds()) <= 20
                        for row in result["records"]):
                     return
             except Exception:
                 _LOGGER.debug("Activity refresh failed; attempt %s", attempt + 1)
-            if attempt == 0:
-                await asyncio.sleep(5)
+            if attempt < 2:
+                await asyncio.sleep(5 * (attempt + 1))
 
     async def async_set_name(self, uid, name):
         async with self.mutex:
@@ -348,8 +405,17 @@ class ActivityStore:
         async with self.mutex:
             records = result["records"]
             self._correlate(records)
+            matches = match_direct_history(records, self.data["direct_rows"])
+            for key, direct in matches.items():
+                self.data["direct_aliases"][key] = direct["transition_id"]
+                if direct.get("user_name"):
+                    self.data["lcm_names"][key] = direct["user_name"]
+                elif direct.get("initiated_by") in ("automation", "ha_user"):
+                    self.data["command_origins"][key] = {field: direct.get(field) for field in ("initiated_by", "automation_name", "automation_entity_id")}
+            self.data["direct_aliases"] = dict(list(self.data["direct_aliases"].items())[-256:])
             self._update_cached_names()
             for row in records:
+                row["activity_source"] = "ble"
                 self._decorate(row)
             seen = set(self.data["seen"])
             fresh = []
@@ -362,11 +428,11 @@ class ActivityStore:
                 if key not in seen:
                     seen.add(key)
                     self.data["seen"].append(key)
-                    if initialized and datetime.fromisoformat(row["timestamp"]) >= datetime.fromisoformat(watermark["timestamp"]):
+                    if key not in self.data["direct_aliases"] and initialized and datetime.fromisoformat(row["timestamp"]) >= datetime.fromisoformat(watermark["timestamp"]):
                         fresh.append(row)
-                if latest is None or datetime.fromisoformat(row["timestamp"]) >= datetime.fromisoformat(latest["timestamp"]):
+                if latest is None or (key in matches and latest.get("transition_id") == matches[key]["transition_id"]) or datetime.fromisoformat(row["timestamp"]) >= datetime.fromisoformat(latest["timestamp"]):
                     latest = dict(row)
-                if row["operation"] == "unlock" and (last_unlock is None or datetime.fromisoformat(row["timestamp"]) >= datetime.fromisoformat(last_unlock["timestamp"])):
+                if row["operation"] == "unlock" and (last_unlock is None or (key in matches and last_unlock.get("transition_id") == matches[key]["transition_id"]) or datetime.fromisoformat(row["timestamp"]) >= datetime.fromisoformat(last_unlock["timestamp"])):
                     last_unlock = dict(row)
             self.data["seen"] = self.data["seen"][-256:]
             self.data["latest"] = latest
