@@ -52,7 +52,6 @@ class ActivityStore:
         self.transition_tasks = {}
         self.fallback_mutex = asyncio.Lock()
         self.recent_rows = {}
-        self.cancel_delay = None
         self.tasks = set()
         self.entry = None
         self.generation = 0
@@ -188,9 +187,6 @@ class ActivityStore:
         if self.unsubscribe:
             self.unsubscribe()
             self.unsubscribe = None
-        if self.cancel_delay:
-            self.cancel_delay()
-            self.cancel_delay = None
 
     async def async_stop(self):
         self.stopping = True
@@ -334,6 +330,10 @@ class ActivityStore:
                 if any(item["transition_id"] == row["transition_id"] for item in direct_rows):
                     return
                 direct_rows.append(dict(row))
+                if row.get("user_name"):
+                    self.pending_lcm = [item for item in self.pending_lcm if not (
+                        item["operation"] == row["operation"] and item["name"] == row["user_name"]
+                        and abs((datetime.fromisoformat(item["timestamp"]) - datetime.fromisoformat(row["timestamp"])).total_seconds()) <= 5)]
                 self.data["direct_rows"] = direct_rows[-256:]
                 when = datetime.fromisoformat(row["timestamp"])
                 for key, attribute in (("latest", "last_activity"), ("last_unlock", "last_unlock")):
@@ -354,23 +354,6 @@ class ActivityStore:
             await self._refresh(generation, transition["operation"],
                                 datetime.fromisoformat(transition["timestamp"]))
 
-    @callback
-    def _schedule_refresh(self, expected, timestamp):
-        self.generation += 1
-        if self.cancel_delay:
-            self.cancel_delay()
-        generation = self.generation
-        @callback
-        def launch(_now):
-            self.cancel_delay = None
-            task = self.entry.async_create_background_task(
-                self.hass, self._refresh(generation, expected, timestamp),
-                "Ultraloq activity refresh"
-            )
-            self.tasks.add(task)
-            task.add_done_callback(self.tasks.discard)
-        self.cancel_delay = async_call_later(self.hass, 5, launch)
-
     async def _refresh(self, generation, expected, timestamp):
         device = dr.async_get(self.hass).async_get_device(
             identifiers={("ultraloq_ble", self.lock.mac_uuid)}
@@ -383,7 +366,7 @@ class ActivityStore:
             try:
                 result = await self.async_read(10, device.id)
                 if any(row["operation"] == expected and
-                       abs((datetime.fromisoformat(row["timestamp"]) - timestamp).total_seconds()) <= 20
+                       abs((datetime.fromisoformat(row["timestamp"]) - timestamp).total_seconds()) <= 5
                        for row in result["records"]):
                     return
             except Exception:
