@@ -35,7 +35,13 @@
                     "scan_interval": "Poll Interval (seconds):",
                     "stagger_delay": "Stagger Delay Between Locks (seconds):",
                     "cloud_battery": "Enable Cloud Battery Level (contacts the U-tec cloud)",
-                    "cloud_battery_interval": "Cloud battery poll interval (hours)"
+                    "cloud_battery_interval": "Cloud battery poll interval (hours)",
+                    "activity_user_discovery": "Automatic activity user discovery",
+                    "activity_user_refresh_interval": "Cloud user refresh interval (hours; 0 = disabled, 24 = daily, 168 = weekly)"
+                },
+                "data_description": {
+                    "activity_user_discovery": "Use cached names first. Contact Xthings only for initial discovery or new native credentials. Turning this off disables automatic user-directory requests, not manual refresh.",
+                    "activity_user_refresh_interval": "Optional scheduled user-directory refresh. Disabled by default. Cloud refreshes may cause Xthings login alerts."
                 }
             }
         }
