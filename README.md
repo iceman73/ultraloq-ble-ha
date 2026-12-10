@@ -20,6 +20,19 @@ This fork adds native activity history to the existing local BLE controls. On th
 | Manual / automatic operation | Native BLE operation source, never guessed from a missing name |
 | Matter / remote operation without a named match | Operation source only; no invented username |
 
+### Cache-first username discovery (Beta 8)
+
+Existing cached native user names are loaded locally on HA restart or integration reload, without an automatic Xthings login. An empty directory from a successful previous refresh is also a valid cache. Cloud access is needed only for initial discovery if no successful directory exists, recent unknown native credentials, explicit manual refresh, or optional scheduled refresh.
+
+In Settings → Devices & services → Ultraloq BLE → Configure:
+
+- **Automatic activity user discovery**: enabled by default; disable to prevent all automatic user-directory requests, including initial discovery. Cached and manually mapped names continue to work. Explicit refresh remains available when cloud access is enabled.
+- **Cloud user refresh interval**: 0 (disabled, default), 24 hours (daily), or 168 hours (weekly). Scheduled checks only run when automatic discovery is enabled and the cached directory is due. They do not force a startup login.
+
+Automatic attempts are separated by at least five minutes across restarts; repeat unresolved native UIDs are retried at most once per day per UID, using a bounded persistent cache. Only recent successful credential operations (last two minutes) trigger discovery, not old history or failed attempts. Manual refresh bypasses these limits. Failed refreshes preserve existing names. Renamed/deleted cloud users may require manual or scheduled refresh. Mapped Users exposes the automatic policy, refresh interval, last attempt and last successful refresh.
+
+This reduces Xthings login notifications; it does not disable account security alerts or change Cloud Battery Level polling, metadata refresh, initial account setup or reauthentication. Those operations may still log in separately. No cloud token is persisted by this feature.
+
 ### Matter-first activity (Beta 7)
 
 Confirmed Matter operations no longer require an activity-history BLE connection. With the existing linked Matter entity, a real lock-state transition waits three seconds for a named Lock Code Manager credential event. A unique matching LCM name, or an explicitly context-verified HA lock command, updates Last Action / Last Unlock directly. LCM helper changes without a state transition do not generate independent activity.
@@ -42,7 +55,7 @@ data:
   device_id: YOUR_BLE_DEVICE_ID
 ```
 
-This read-only action returns native user names and UIDs. Native user discovery also runs at startup and every 24 hours for cloud-enabled entries. Unknown native credentials can request another refresh at most once every five minutes automatically. The manual action bypasses that rate limit. Successful refreshes replace the cloud directory; failures preserve the cache. Manual UID mappings take precedence.
+This read-only action returns native user names and UIDs. Beta 8 uses cached names at startup, discovers recent unknown native credentials on demand and disables scheduled refresh by default. The manual action bypasses that rate limit. Successful refreshes replace the cloud directory; failures preserve the cache. Manual UID mappings take precedence.
 
 ```yaml
 action: ultraloq_ble.set_activity_trigger
@@ -178,7 +191,7 @@ This integration is designed so the cloud is used only when needed:
 - credential reauthentication
 - manual lock metadata refresh
 - optional Cloud Battery Level polling, only when explicitly enabled
-- native activity username discovery on supported Bolt locks when cloud access is enabled (startup, daily, and rate-limited unknown-user refresh)
+- native activity username discovery on supported Bolt locks when cloud access is enabled (initial discovery, on-demand unknown-user refresh and optional scheduled refresh)
 
 Normal operation such as:
 
