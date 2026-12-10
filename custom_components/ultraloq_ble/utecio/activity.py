@@ -305,3 +305,38 @@ def match_direct_history(rows, direct_rows, window=5):
             if len(matches) == 1 and sum(
                 any(item["transition_id"] == matches[0]["transition_id"] for item in others)
                 for others in candidates.values()) == 1}
+
+
+def cloud_refresh_due(now, last_success, last_attempt, interval_hours, *, initial=False):
+    """Use persistent timestamps across reloads; an empty successful directory is valid."""
+    def elapsed(value):
+        if not value:
+            return float("inf")
+        try:
+            stamp = datetime.fromisoformat(value)
+            if stamp.utcoffset() is None:
+                return float("inf")
+            return max(0, (now - stamp).total_seconds())
+        except (ValueError, TypeError):
+            return float("inf")
+    if elapsed(last_attempt) < 300:
+        return False
+    if initial:
+        return not last_success
+    return bool(interval_hours and elapsed(last_success) >= interval_hours * 3600)
+
+
+def unknown_native_users(records, now, max_age=120):
+    """Only recent unresolved successful credential operations warrant auto discovery."""
+    users = set()
+    for row in records:
+        uid = row.get("user_id")
+        if (uid in (None, 0, 0xF0000000, 0xFFFFFFFF)
+                or row.get("user_name")
+                or row.get("operation") not in ("lock", "unlock")
+                or row.get("operation_source") not in ("fingerprint", "pin", "keycard")):
+            continue
+        age = (now - datetime.fromisoformat(row["timestamp"])).total_seconds()
+        if -10 <= age <= max_age:
+            users.add(str(uid))
+    return users
