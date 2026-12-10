@@ -15,6 +15,9 @@ import homeassistant.helpers.config_validation as cv
 
 from .const import (
     CONF_API_DEVICES,
+    CONF_ACTIVITY_USER_DISCOVERY,
+    CONF_ACTIVITY_USER_REFRESH_INTERVAL,
+    DEFAULT_ACTIVITY_USER_REFRESH_INTERVAL,
     CONF_CLOUD_ACCESS,
     CONF_CLOUD_BATTERY,
     CONF_CLOUD_BATTERY_INTERVAL,
@@ -174,6 +177,16 @@ class UltraloqOptionsFlowHandler(config_entries.OptionsFlow):
         if self._config_entry.data.get(CONF_CLOUD_ACCESS, True):
             options.update(
                 {
+                    vol.Optional(
+                        CONF_ACTIVITY_USER_DISCOVERY,
+                        default=self._config_entry.options.get(CONF_ACTIVITY_USER_DISCOVERY, True),
+                    ): cv.boolean,
+                    vol.Optional(
+                        CONF_ACTIVITY_USER_REFRESH_INTERVAL,
+                        default=self._config_entry.options.get(
+                            CONF_ACTIVITY_USER_REFRESH_INTERVAL, DEFAULT_ACTIVITY_USER_REFRESH_INTERVAL
+                        ),
+                    ): vol.All(vol.Coerce(int), vol.In([0, 24, 168])),
                     vol.Optional(
                         CONF_CLOUD_BATTERY,
                         default=self._config_entry.options.get(
