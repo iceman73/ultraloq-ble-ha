@@ -1,11 +1,11 @@
 """Local activity metadata; never stores lock credentials."""
 import asyncio
 from datetime import datetime, timedelta
-from time import monotonic
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import async_track_time_interval
 from .utecio.api import UtecClient
+from .const import CONF_ACTIVITY_USER_DISCOVERY, CONF_ACTIVITY_USER_REFRESH_INTERVAL
 
 from homeassistant.helpers.storage import Store
 from homeassistant.core import callback
@@ -20,7 +20,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_send
 from .utecio.activity import (
     activity_key, LCM_EVENTS, parse_lcm_event, correlate_lcm,
     command_origin, correlate_commands, activity_origin,
-    direct_activity, match_direct_history,
+    direct_activity, match_direct_history, cloud_refresh_due, unknown_native_users,
 )
 
 EVENT_ACTIVITY = "ultraloq_ble_lock_activity"
@@ -38,7 +38,6 @@ class ActivityStore:
         self.mutex = asyncio.Lock()
         self.read_mutex = asyncio.Lock()
         self.cloud_mutex = asyncio.Lock()
-        self.last_cloud_attempt = float('-inf')
         self.cloud_unsubscribe = None
         self.stopping = False
         self.unsubscribe = None
@@ -55,7 +54,7 @@ class ActivityStore:
         self.tasks = set()
         self.entry = None
         self.generation = 0
-        self.data = {"users": {}, "seen": [], "latest": None, "last_unlock": None, "trigger_entity": None, "cloud_users": {}, "cloud_refreshed_at": None, "cloud_status": "not_attempted", "lcm_names": {}, "command_origins": {}, "direct_rows": [], "direct_aliases": {}}
+        self.data = {"users": {}, "seen": [], "latest": None, "last_unlock": None, "trigger_entity": None, "cloud_users": {}, "cloud_refreshed_at": None, "cloud_status": "not_attempted", "cloud_last_attempt_at": None, "unknown_user_attempts": {}, "lcm_names": {}, "command_origins": {}, "direct_rows": [], "direct_aliases": {}}
 
     async def async_load(self):
         saved = await self.store.async_load()
@@ -69,6 +68,14 @@ class ActivityStore:
     def cloud_enabled(self):
         return bool(self.entry and self.entry.data.get("cloud_access", True)
                     and self.entry.data.get(CONF_EMAIL) and self.entry.data.get(CONF_PASSWORD))
+
+    @property
+    def automatic_discovery(self):
+        return self.cloud_enabled and self.entry.options.get(CONF_ACTIVITY_USER_DISCOVERY, True)
+
+    @property
+    def user_refresh_interval(self):
+        return self.entry.options.get(CONF_ACTIVITY_USER_REFRESH_INTERVAL, 0) if self.entry else 0
 
     @property
     def names(self):
@@ -101,22 +108,43 @@ class ActivityStore:
         task.add_done_callback(self.tasks.discard)
 
     def start_cloud(self):
-        if not self.cloud_enabled:
+        if not self.automatic_discovery:
             return
-        self._spawn(self.async_refresh_users(), "Ultraloq startup user refresh")
-        @callback
-        def refresh(_now):
-            if not self.stopping:
-                self._spawn(self.async_refresh_users(), "Ultraloq daily user refresh")
-        self.cloud_unsubscribe = async_track_time_interval(self.hass, refresh, timedelta(hours=24))
+        if not self.data["cloud_refreshed_at"] and not self.data["cloud_users"]:
+            self._spawn(self.async_refresh_users(reason="initial"), "Ultraloq initial user discovery")
+        if self.user_refresh_interval:
+            @callback
+            def refresh(_now):
+                if not self.stopping:
+                    self._spawn(self.async_refresh_users(reason="scheduled"), "Ultraloq scheduled user refresh")
+            # Check cached timestamps hourly, without logging in unless actually due.
+            self.cloud_unsubscribe = async_track_time_interval(self.hass, refresh, timedelta(hours=1))
 
-    async def async_refresh_users(self, force=False):
+    async def async_refresh_users(self, force=False, reason="initial", unknown_uids=()):
         async with self.cloud_mutex:
-            if self.stopping or not self.cloud_enabled:
+            if self.stopping or not self.cloud_enabled or (not force and not self.automatic_discovery):
                 return {"status": "disabled", "user_count": len(self.names)}
-            if not force and monotonic() - self.last_cloud_attempt < 300:
-                return {"status": "rate_limited", "user_count": len(self.names)}
-            self.last_cloud_attempt = monotonic()
+            now = dt_util.utcnow()
+            last_attempt = self.data["cloud_last_attempt_at"]
+            if not force:
+                if reason == "unknown":
+                    unknown_uids = [uid for uid in unknown_uids if uid not in self.names and
+                        cloud_refresh_due(now, None, self.data["unknown_user_attempts"].get(uid), 0, initial=True)
+                        and (not self.data["unknown_user_attempts"].get(uid) or
+                             (now - datetime.fromisoformat(self.data["unknown_user_attempts"][uid])).total_seconds() >= 86400)]
+                    allowed = bool(unknown_uids) and cloud_refresh_due(now, None, last_attempt, 0, initial=True)
+                else:
+                    allowed = cloud_refresh_due(now, self.data["cloud_refreshed_at"], last_attempt,
+                                                self.user_refresh_interval, initial=reason == "initial")
+                if not allowed:
+                    return {"status": "cached", "user_count": len(self.names)}
+            # Persist before network access so restarts cannot reset the cooldown.
+            async with self.mutex:
+                self.data["cloud_last_attempt_at"] = now.isoformat()
+                for uid in unknown_uids:
+                    self.data["unknown_user_attempts"][uid] = now.isoformat()
+                self.data["unknown_user_attempts"] = dict(list(self.data["unknown_user_attempts"].items())[-256:])
+                await self.store.async_save(self.data)
             try:
                 client = UtecClient(self.entry.data[CONF_EMAIL], self.entry.data[CONF_PASSWORD],
                                     session=async_get_clientsession(self.hass))
@@ -144,12 +172,11 @@ class ActivityStore:
         async with self.read_mutex:
             result = await self.lock.async_get_activity_logs(limit, dt_util.now())
             processed = await self.async_process(result, device_id)
-        if self.cloud_enabled and not self.stopping and any(
-            row.get("user_id") not in (None, 0, 0xF0000000, 0xFFFFFFFF)
-            and row["operation_source"] in ("fingerprint", "pin", "keycard")
-            and not row.get("user_name") for row in processed["records"]
-        ) and monotonic() - self.last_cloud_attempt >= 300:
-            self._spawn(self.async_refresh_users(), "Ultraloq unknown user refresh")
+        if self.automatic_discovery and not self.stopping:
+            unknown = unknown_native_users(processed["records"], dt_util.utcnow())
+            if unknown:
+                self._spawn(self.async_refresh_users(reason="unknown", unknown_uids=unknown),
+                            "Ultraloq unknown user refresh")
         return processed
 
     def start_trigger(self, entry):
