@@ -285,7 +285,9 @@ class UltraloqMappedUsersSensor(UltraloqLastActionSensor):
     @property
     def extra_state_attributes(self):
         store = self.lock.activity_store
-        return {"automatic_discovery": store.cloud_enabled,
+        return {"automatic_discovery": store.automatic_discovery,
+                "cloud_refresh_interval_hours": store.user_refresh_interval,
+                "cloud_last_attempt_at": store.data["cloud_last_attempt_at"],
                 "cloud_status": store.data["cloud_status"],
                 "cloud_refreshed_at": store.data["cloud_refreshed_at"],
                 "cloud_user_count": len(store.data["cloud_users"])}
