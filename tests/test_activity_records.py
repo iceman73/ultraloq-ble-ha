@@ -243,5 +243,33 @@ class ActivityTests(unittest.TestCase):
         self.assertEqual(activity.match_direct_history([matter], [row, {**row, "transition_id": "two"}]), {})
 
 
+    def test_cache_first_cloud_policy(self):
+        from datetime import timedelta
+        now = datetime(2026, 1, 2, tzinfo=timezone.utc)
+        old = (now - timedelta(days=2)).isoformat()
+        recent = (now - timedelta(seconds=30)).isoformat()
+        self.assertTrue(activity.cloud_refresh_due(now, None, None, 0, initial=True))
+        self.assertFalse(activity.cloud_refresh_due(now, old, None, 0, initial=True))
+        self.assertFalse(activity.cloud_refresh_due(now, old, None, 0))
+        self.assertTrue(activity.cloud_refresh_due(now, old, None, 24))
+        self.assertFalse(activity.cloud_refresh_due(now, old, None, 168))
+        self.assertFalse(activity.cloud_refresh_due(now, None, recent, 0, initial=True))
+        self.assertFalse(activity.cloud_refresh_due(now, old, recent, 24))
+
+    def test_unknown_user_refresh_only_recent_successful_credentials(self):
+        from datetime import timedelta
+        now = datetime(2026, 1, 2, tzinfo=timezone.utc)
+        row = {"timestamp": now.isoformat(), "operation": "unlock",
+               "operation_source": "fingerprint", "user_id": 42, "user_name": None}
+        self.assertEqual(activity.unknown_native_users([row], now), {"42"})
+        self.assertEqual(activity.unknown_native_users([
+            {**row, "user_name": "Known"},
+            {**row, "timestamp": (now - timedelta(minutes=3)).isoformat()},
+            {**row, "user_id": 0xF0000000},
+            {**row, "operation_source": "matter"},
+            {**row, "operation": "failed_access"}
+        ], now), set())
+
+
 if __name__ == "__main__":
     unittest.main()
